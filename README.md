@@ -1,16 +1,14 @@
 # engineering-workflow
 
-A Claude Code plugin with skills and subagents for running software work: planning it, building it in parallel and reviewing it.
+A Claude Code plugin with workflows for running software work: planning it, building it in parallel and reviewing it.
 
 ## What's inside
 
 | | What it does |
 |---|---|
-| `issue-pipeline` skill | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes locally. |
-| `issue-builder` agent | Implements one lane in its own git worktree: failing tests first, then the code. |
-| `issue-reviewer` agent | Reviews one lane's diff against its issues, read-only. |
+| `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch. |
 
-The reasoning behind each skill lives in [`docs/`](docs/), starting with [`docs/issue-pipeline.md`](docs/issue-pipeline.md).
+The reasoning behind each workflow lives in [`docs/`](docs/), starting with [`docs/issue-pipeline.md`](docs/issue-pipeline.md).
 
 ## Install
 
@@ -30,13 +28,7 @@ claude plugin marketplace add RomanosTrechlis/engineering-workflow
 claude plugin install engineering-workflow@engineering-workflow
 ```
 
-Start a new session (or run `/reload-plugins`) and check that it loaded:
-
-```bash
-claude plugin details engineering-workflow
-```
-
-If the install fails because you have no GitHub SSH key, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` and try again.
+Start a new session (or run `/reload-plugins`). If the install fails because you have no GitHub SSH key, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` and try again.
 
 ### Updates
 
@@ -50,22 +42,35 @@ or turn on auto-update for the marketplace under **Marketplaces** in `/plugin`.
 
 ## Requirements
 
-- Claude Code with plugin support
+- Claude Code with [dynamic workflows](https://code.claude.com/docs/en/workflows) (a paid plan; on Pro, turn on the Dynamic workflows row in `/config`)
 - `git` and the GitHub CLI (`gh`), signed in to the account that owns the issues
-- Python 3 (the planning script uses only the standard library)
 
 ## Using issue-pipeline
 
-1. Write the issues. In the session where you discussed the design, `/to-tickets` from Matt Pocock's skills breaks the plan into issues with acceptance criteria and "Blocked by" lists, which is what the pipeline reads. Any issue with an `## Acceptance criteria` checklist works.
-2. Open a **new** session in the repository. Sonnet is enough for the orchestrator, and a fresh session keeps every orchestration step cheap.
-3. Ask for the run, for example:
+Plugin workflows are named after the plugin, so the command is `/engineering-workflow:issue-pipeline`. A workflow can't stop to ask you anything once it runs, so the pipeline runs twice: once to plan, once to build.
+
+1. **Write the issues.** In the session where you discussed the design, `/to-tickets` from Matt Pocock's skills breaks the plan into issues with acceptance criteria and "Blocked by" lists, which is what the pipeline reads. Any issue with an `## Acceptance criteria` checklist works.
+2. **Plan.** Open a new session in the repository (Sonnet is enough) and run:
 
    ```
    /engineering-workflow:issue-pipeline 36 39 41
    ```
 
-   or just "run issues 36, 39 and 41 through the pipeline".
-4. Approve the lane plan. The skill builds, reviews and merges every lane into your local base branch without asking again, then asks once before pushing and closing the issues.
+   A planner reads the issues and returns the lanes. Nothing is changed. Claude shows you the plan.
+3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, which builds, reviews and merges every lane into your local branch.
+4. **Push.** Claude summarises the run and asks once before pushing and closing the issues.
+
+Run `/workflows` at any time to watch the lanes.
+
+### A shorter command
+
+To run it as plain `/issue-pipeline`, copy the script into your personal workflows folder:
+
+```bash
+mkdir -p ~/.claude/workflows && cp workflows/issue-pipeline.js ~/.claude/workflows/
+```
+
+That copy doesn't update with the plugin; copy it again after you pull changes.
 
 ## Repository layout
 
@@ -73,15 +78,15 @@ or turn on auto-update for the marketplace under **Marketplaces** in `/plugin`.
 .claude-plugin/
   marketplace.json      the marketplace, listing this repo as its one plugin
   plugin.json           the plugin manifest
-skills/<skill>/         one folder per skill: SKILL.md plus its scripts
-agents/<agent>.md       subagents, available as engineering-workflow:<agent>
-docs/<skill>.md         the reasoning behind each skill
+workflows/<name>.js     one script per workflow, run as /engineering-workflow:<name>
+tests/<name>.test.mjs   control-flow tests for each workflow, with a fake agent()
+docs/<name>.md          the reasoning behind each workflow
 ```
 
-## Adding a skill
+## Adding a workflow
 
-1. Add `skills/<name>/SKILL.md`, with any scripts or reference files beside it.
-2. Put subagents the skill needs in `agents/`.
-3. Write `docs/<name>.md`: what the skill replaces, the decisions and why, and what is not verified yet.
+1. Add `workflows/<name>.js`, starting with `export const meta = { name, description }` (plain literals only).
+2. Add `tests/<name>.test.mjs` and run it with `node tests/<name>.test.mjs workflows/<name>.js`.
+3. Write `docs/<name>.md`: what it replaces, the decisions and why, and what is not verified yet.
 4. Add a row to the table at the top of this README.
 5. Run `claude plugin validate .` before you push.
