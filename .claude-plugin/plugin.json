@@ -1,0 +1,8 @@
+{
+  "name": "engineering-workflow",
+  "description": "Run GitHub issues through tests-first implementation and independent review in parallel lanes.",
+  "author": {
+    "name": "Romanos Trechlis"
+  },
+  "repository": "https://github.com/RomanosTrechlis/engineering-workflow"
+}

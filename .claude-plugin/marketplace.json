@@ -1,0 +1,14 @@
+{
+  "name": "engineering-workflow",
+  "description": "Skills and agents for running software work with Claude Code: planning, parallel implementation and review.",
+  "owner": {
+    "name": "Romanos Trechlis"
+  },
+  "plugins": [
+    {
+      "name": "engineering-workflow",
+      "source": "./",
+      "description": "Run GitHub issues through tests-first implementation and independent review in parallel lanes."
+    }
+  ]
+}
