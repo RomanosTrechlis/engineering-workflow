@@ -12,7 +12,7 @@ This document keeps the reasoning behind the `issue-pipeline` workflow: the proc
 6. An orchestrator session relays problems between these sessions and revives them when needed.
 7. The orchestrator archives finished sessions and merges finished issues.
 
-## What one measured run showed
+## What one run of the old process showed
 
 One round of four issues (three code changes, one docs change) on a Go command-line tool, measured from the Claude Code session logs (`.jsonl` files). Costs are API list prices at the time of writing (December 2026). Sonnet 5.5 per million tokens: $2 input, $10 output, $0.10 cache read, $2.50 for a 5-minute cache write, $4 for a 1-hour cache write. Opus 5.5 costs twice as much on every line. On a subscription these are not what you pay, but they show where the usage goes.
 
@@ -31,6 +31,30 @@ What the numbers said:
 5. **Tests, not the model, took most of the session time.** For example, one review spent 3.5 minutes in the model and 15.6 minutes running tools.
 6. **Review earned its place.** All four reviews found something that needed fixing.
 7. **The 400k auto-compact setting never mattered.** No worker went past 178k tokens.
+
+## What the first real run showed
+
+Seven issues on an Android app whose full test gate takes 10–30 minutes, measured from the logs at the same list prices.
+
+| | Time | Cost | Tokens |
+|---|---|---|---|
+| Plan run | 2 min | $0.81 | 2.0M |
+| Build run that stopped: a lane went looking for a JDK in WSL | 2h31m | $4.17 | 9.2M |
+| Build run that stopped: worktrees cut from the remote branch, not the local base | 5 min | $0.84 | 2.1M |
+| Main build run: three lanes merged, one stopped | 3h46m | $19.65 | 45.0M |
+| The stopped lane, finished by hand | 56 min | $3.17 | 8.4M |
+| Orchestrating session (Sonnet, the whole day) | — | $3.90 | 8.9M |
+| **Total** | **7h43m** | **$32.54** | **75.6M** |
+
+What it said:
+
+1. **The design worked where it was meant to.** Orchestration cost $3.90 for the whole day, and each approval took the user a few minutes instead of an hour or more.
+2. **Waiting on tests dominated.** Agents spent about 200 minutes waiting on Gradle. The merge step ran the full gate once per lane, which took 117 of the main run's 227 minutes.
+3. **Long waits made the 5-minute cache expensive.** Every wait longer than five minutes expired the agent's cache, so its next turn rewrote its whole context. That cost $7.56, 38% of the main run.
+4. **Workflow agents start at about 78k tokens,** like full sessions.
+5. **The false starts had three causes:** a missing toolchain, worktrees cut from the remote branch instead of the local base, and a launch from outside the repository.
+
+The decisions below marked *(after the first run)* come from these findings.
 
 ## Decisions
 
@@ -59,7 +83,7 @@ Lanes run in waves: a lane starts once every lane it is blocked by has merged, a
 
 Separate sessions had to be started by the orchestrator, which Remote Control only allows in a turn the user started. Workflow agents need no such approval, so the whole build runs from the one message that approves the plan.
 
-Workflow agents also write to the 5-minute prompt cache ($2.50 per million on Sonnet 5.5) where the separate sessions wrote to the 1-hour cache ($4), and agents with the same model, effort and working directory can share each other's cached prefix.
+Workflow agents also write to the 5-minute prompt cache ($2.50 per million on Sonnet 5.5) where the separate sessions wrote to the 1-hour cache ($4), and agents with the same model, effort and working directory can share each other's cached prefix. The catch, seen in the first run: a wait longer than five minutes expires the cache, so slow test runs are now kept out of the builders (see Merging).
 
 Anthropic's October 2026 guidance on folding subagents into a single agent loop keeps subagents for two cases this workflow relies on: parallel tasks that need fresh context windows they can throw away, and independent verification.
 
@@ -79,9 +103,31 @@ When the reviewer says FIX, a new agent applies the findings in the same worktre
 
 Every agent returns JSON in a fixed shape (status, branch, worktree, verdict, findings). The script branches on those fields, so a builder's prose can't be misread as a pass, and nothing long ever reaches the session.
 
-### Merging
+### Merging: one gate per wave, on a cheap agent *(after the first run)*
 
-After each wave, one merge agent merges the lanes that passed, one at a time: rebase in the lane's worktree, run the tests, merge with `--no-ff`, remove the worktree. A lane that conflicts or fails is left unmerged with the reason. Local merges need no approval, because each is tested and easy to undo. Pushing and closing issues happen only after the run, when the user says yes.
+Builders and reviewers run only targeted tests, for the modules they changed. The full gate (the whole test suite, lint, slow suites) runs once per wave, in one integration step:
+
+1. A Haiku agent creates an integration branch from the local base in its own worktree.
+2. It merges every lane that passed review into that branch.
+3. It runs the full gate once.
+4. If the gate passes, the base branch fast-forwards to the integration branch and the lane worktrees are removed.
+5. If the gate fails and one lane is clearly the cause, that lane is dropped and the gate runs once more. Otherwise nothing merges, and the failing tests are reported.
+
+In the first run, the merge step ran the full gate once per lane and the builders ran it too. That cost two hours and most of the cache rewrites. Now the long waits happen once per wave, in the smallest and cheapest context. Local merges still need no approval, because each one is tested and easy to undo. Pushing and closing issues happen only after the run, when the user says yes.
+
+### Lanes start from the local base *(after the first run)*
+
+Workflow worktrees can be created from the remote's branch rather than the local base, which stopped one run. The builder now starts its lane branch with `git switch -c lane-<id> <base>`. Worktrees share the repository's branches, so the local base is always reachable from them. Lanes in later waves therefore build on the lanes merged before them, even though nothing has been pushed.
+
+### Stop instead of installing *(after the first run)*
+
+One builder spent over two hours trying to find a JDK and Android SDK in WSL. Every agent now checks first that the test command runs at all. If a toolchain is missing, it stops and reports. It never installs toolchains or moves to another environment, because that is the user's decision.
+
+### Warnings, and the repository root *(after the first run)*
+
+The planner had put preconditions, such as "the local base is 68 commits behind" or "an open PR overlaps two lanes", into the test commands, so every builder received them. They now go in a separate `warnings` list that Claude shows the user before the plan. The test commands are split into `targeted_tests` (for builders and reviewers) and `full_gate` (for the integration step).
+
+The planner also checks that it was started from the repository's root. The build run refuses a plan without these fields, so a plan from the older version can't run.
 
 ### Splitting issues is a different tool
 
@@ -101,22 +147,18 @@ An earlier version was a skill with two plugin subagents and a Python planning s
 - The planning script became the planner agent, because a workflow script can't run commands and a plugin workflow has no reliable path to a bundled script.
 - The two subagent files became prompts inside the script. That also dropped their restricted tool lists, since no option for limiting a workflow agent's tools was found. How big an agent's starting context is now needs measuring.
 
-## Expected effect
+## Expected effect of the changes after the first run
 
-An estimate, not a measurement: the measured requests of the round above, recomputed for the workflow. Workers pay 5-minute cache prices, skip one cold start per issue, and get a findings-only recheck after each fix. Their starting context is taken as 35k–80k tokens, because it hasn't been measured. The orchestrating session only starts two runs and reads two results.
+An estimate, not a measurement, for a run like the first one:
 
-| | Measured | Estimated with the workflow |
-|---|---|---|
-| Workers | $10.25 | $6.30–8.90 |
-| Orchestration | $10.04 | under $0.50 |
-| **Total** | **$20.30** | **~$7–9.50** |
-| Wall time for the round | 3h41m | ~45–55 min, plus the time to approve the plan |
-| User approvals | 3 "go"s and a merge | plan, then push |
+- **About 1h20m less.** The builders no longer wait on full gates, and wave 1 runs one gate instead of one per lane.
+- **About $5–6 less.** Most of the $7.56 of cache rewrites came from builders and merges waiting on long test runs. Those waits now happen once per wave, in a small Haiku context.
+- **Neither false start would recur.** The base-branch problem is fixed, and a missing toolchain now stops a lane within minutes.
 
 ## Not verified yet
 
-- A real run of the workflow on a repository: so far only its control flow is tested, with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
-- How big a workflow agent's starting context is.
+- A real run of this version. The first real run used the version before the *(after the first run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- Whether Haiku handles the integration step well, especially working out which lane broke a failing gate.
 - That the plugin workflow registers as `/engineering-workflow:issue-pipeline` in every Claude Code surface, including the desktop app.
 - Reading GitHub's native issue dependencies (`/issues/{n}/dependencies/blocked_by`) on a real repository.
 

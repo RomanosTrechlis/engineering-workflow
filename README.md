@@ -50,14 +50,14 @@ or turn on auto-update for the marketplace under **Marketplaces** in `/plugin`.
 Plugin workflows are named after the plugin, so the command is `/engineering-workflow:issue-pipeline`. A workflow can't stop to ask you anything once it runs, so the pipeline runs twice: once to plan, once to build.
 
 1. **Write the issues.** In the session where you discussed the design, `/to-tickets` from Matt Pocock's skills breaks the plan into issues with acceptance criteria and "Blocked by" lists, which is what the pipeline reads. Any issue with an `## Acceptance criteria` checklist works.
-2. **Plan.** Open a new session in the repository (Sonnet is enough) and run:
+2. **Plan.** Open a new session in the repository's root folder (Sonnet is enough) and run:
 
    ```
    /engineering-workflow:issue-pipeline 36 39 41
    ```
 
-   A planner reads the issues and returns the lanes. Nothing is changed. Claude shows you the plan.
-3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, which builds, reviews and merges every lane into your local branch.
+   A planner reads the issues and returns the lanes, plus any warnings to settle first, such as your local branch being behind its remote. Nothing is changed. Claude shows you the warnings and the plan.
+3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch.
 4. **Push.** Claude summarises the run and asks once before pushing and closing the issues.
 
 Run `/workflows` at any time to watch the lanes.

@@ -1,10 +1,11 @@
 export const meta = {
   name: 'issue-pipeline',
-  description: 'Run GitHub issues through tests-first builds and independent reviews in parallel lanes, then merge them locally. Two runs: first with args {issues: [numbers]} (or {label} or {milestone}) to get a lane plan to show the user; then, once the user approves it, with args {plan} set to that plan to build, review and merge. Never pushes or closes issues.',
+  description: 'Run GitHub issues through tests-first builds and independent reviews in parallel lanes, then merge them locally. Start it from the repository root. Two runs: first with args {issues: [numbers]} (or {label} or {milestone}) to get a lane plan and any warnings to show the user; then, once the user approves it, with args {plan} set to that plan to build, review and merge. Never pushes or closes issues.',
 }
 
 const MODEL = 'sonnet'
-const MAX_PARALLEL_LANES = 4 // each lane runs the test suite; more at once just fights over the CPU
+const GATE_MODEL = 'haiku' // the gate agent mostly waits on long test runs; keep the context it re-sends small and cheap
+const MAX_PARALLEL_LANES = 4 // lanes share one machine's CPU for builds and tests
 const MAX_FIX_ROUNDS = 2
 
 const str = { type: 'string' }
@@ -12,10 +13,13 @@ const strs = { type: 'array', items: str }
 
 const PLAN_SCHEMA = {
   type: 'object',
-  required: ['base', 'test_commands', 'lanes', 'left_out'],
+  required: ['repo_root', 'base', 'targeted_tests', 'full_gate', 'warnings', 'lanes', 'left_out'],
   properties: {
+    repo_root: str,
     base: str,
-    test_commands: str,
+    targeted_tests: str,
+    full_gate: str,
+    warnings: strs,
     lanes: {
       type: 'array',
       items: {
@@ -72,6 +76,10 @@ const MERGE_SCHEMA = {
   },
 }
 
+const REPORT = 'Report in the structured format only: no diffs, no logs.'
+const NO_INSTALL = 'If a command needs a toolchain that is missing here (a JDK, an SDK, a compiler, a service), stop at once and report it. Never install toolchains or move to another environment such as WSL or Docker: that is the user\'s call.'
+const WAITING = 'When a command runs for minutes, wait for it with one blocking command per check, for as long as your tool allows, instead of short polls: every check after a few idle minutes re-sends your whole context.'
+
 const A = args || {}
 
 // ---------- First run: plan ----------
@@ -84,8 +92,9 @@ if (!A.plan) {
   if (!which) return { error: 'Give args {issues: [numbers]}, {label} or {milestone}.' }
 
   const plan = await agent(
-    `Plan an issue pipeline run for ${which} in this repository. Change nothing: read only.
+    `Plan an issue pipeline run for ${which}. Change nothing: read only.
 
+0. Run \`git rev-parse --show-toplevel\`. If this isn't a git repository, or the current directory isn't its top level, set repo_root to "" and stop. Otherwise set repo_root to that path.
 1. Read each issue with \`gh issue view <n> --json number,title,body,labels,state\` (for a label or milestone, list them first with \`gh issue list\`).
    - What to build: the "## What to build" section, or a one-paragraph summary of the body if there is none.
    - Acceptance criteria: the checklist under "## Acceptance criteria".
@@ -98,21 +107,31 @@ if (!A.plan) {
    - Bundle tiny related issues into one lane: a lane should be one change a reviewer can read in about five minutes.
    - Different lanes must not touch the same files.
    - blocked_by_lanes lists the lanes holding issues that block this lane's issues.
-5. base: the current branch (\`git branch --show-current\`). test_commands: how this repo runs its tests (check CLAUDE.md, the README and CI config), including any slow suite to run only once at the end.`,
+5. base: the current branch (\`git branch --show-current\`).
+6. Tests, from CLAUDE.md, the README and CI config:
+   - targeted_tests: how to run only the tests for one module, class or test name. Builders use this.
+   - full_gate: the full check this repo requires before merging (full test suite, lint, slow suites). It runs once per wave.
+   Commands only: no preconditions in these fields.
+7. warnings: everything the user must know or do before the build run, such as the local base branch being behind its remote, open pull requests that overlap a lane, repo rules this pipeline bends (for example local merges instead of pull requests), or a missing toolchain. Check that the targeted test command can run here at all.`,
     { label: 'planner', phase: 'Plan', model: MODEL, effort: 'high', schema: PLAN_SCHEMA },
   )
   if (!plan) return { error: 'The planner stopped without a plan.' }
+  if (!plan.repo_root) return { error: 'Not started from the root of a git repository. Start the session in the repository root and plan again.' }
   return {
     mode: 'plan',
     plan,
-    next: 'Show the user the lanes as one table (lane, issues, files, blocked by, docs-only) and the left-out issues with reasons. If they approve, run issue-pipeline again with args {plan: <this plan object, with any changes they asked for>}. That run builds, reviews and merges every lane into the local base branch; it never pushes or closes issues.',
+    next: 'First show the user the warnings and help settle them. Then show the lanes as one table (lane, issues, files, blocked by, docs-only) and the left-out issues with reasons. If the user approves, run issue-pipeline again with args {plan: <this plan object, with any changes they asked for>}. That run builds, reviews and merges every lane into the local base branch; it never pushes or closes issues.',
   }
 }
 
 // ---------- Second run: build, review, merge ----------
 
 const plan = A.plan
+if (!plan.repo_root || !plan.full_gate || !plan.targeted_tests) {
+  return { error: 'This plan has no repo_root, full_gate or targeted_tests, so it comes from an older version of the workflow. Plan again.' }
+}
 const base = plan.base
+const root = plan.repo_root
 
 function issuesText(lane) {
   return lane.issues.map(i =>
@@ -120,28 +139,27 @@ function issuesText(lane) {
   ).join('\n\n')
 }
 
-const REPORT = 'Report in the structured format only: no diffs, no logs.'
-
 async function runLane(lane) {
-  const brief = `Lane ${lane.id}. Base branch: ${base}. Test commands: ${plan.test_commands}\nLikely files: ${lane.files.join(', ')}\n\n${issuesText(lane)}`
+  const branch = `lane-${lane.id}`
+  const brief = `Lane ${lane.id}. Base branch: ${base}. Targeted tests: ${plan.targeted_tests}\nLikely files: ${lane.files.join(', ')}\n\n${issuesText(lane)}`
 
   const build = await agent(
     `You implement the GitHub issues below, test-first, in this worktree, one issue at a time in the order given.
-If the worktree is on a detached HEAD, first create the branch lane-${lane.id}.
 
+0. This worktree may have been created from another commit. Start the lane from the local base: \`git switch -c ${branch} ${base}\` (if ${branch} already exists, switch to it and rebase it on ${base}). Then check that the targeted test command runs at all here, on one small existing test. ${NO_INSTALL}
 1. Read only what the issues need: CLAUDE.md, then the likely files. Search before opening whole files.
 2. ${lane.docs_only ? 'This lane is docs-only: skip tests.' : 'Turn each acceptance criterion into a test. Run them and confirm they fail for the expected reason, not a compile or setup error. Commit: `test: <issue title> (#n)`.'}
 3. Make the smallest change that ${lane.docs_only ? 'does what the issues ask' : 'makes those tests pass. Do not change or delete the tests from step 2; they are the agreed spec. If one is wrong, stop and set status "stopped" with the reason'}. Commit: \`<type>: <issue title> (#n)\`.
-4. ${lane.docs_only ? 'Check links and examples you touched.' : 'Run the package tests, then the full suite once. Run any slow suite once, at the end.'}
+4. ${lane.docs_only ? 'Check links and examples you touched.' : 'Run the targeted tests for every module you changed. Do not run the full gate or slow suites: the merge step runs them once for the whole wave.'} ${WAITING}
 
-In your report: status "done" or "stopped", the branch, the worktree's absolute path, commit subjects, test commands with pass/fail counts, and in notes anything you couldn't do or did differently from the issues. ${REPORT}
+In your report: status "done" or "stopped", the branch (${branch}), the worktree's absolute path, commit subjects, test commands with pass/fail counts, and in notes anything you couldn't do or did differently from the issues. ${REPORT}
 
 ${brief}`,
     { label: `build ${lane.id}`, phase: 'Build', model: MODEL, effort: 'high', isolation: 'worktree', schema: BUILD_SCHEMA },
   )
   if (!build || build.status !== 'done') return { lane: lane.id, status: 'stopped', reason: build ? build.notes : 'the builder stopped' }
 
-  const reviewBrief = `Worktree: ${build.worktree} (cd there for every command and use absolute paths). Branch: ${build.branch}. Base: ${base}.
+  const reviewBrief = `Worktree: ${build.worktree} (cd there for every command and use absolute paths). Branch: ${build.branch}. Base: ${base}. Targeted tests: ${plan.targeted_tests}
 Builder's report: commits ${build.commits.join('; ')}. Tests: ${build.tests}. Notes: ${build.notes}
 
 ${issuesText(lane)}`
@@ -151,7 +169,7 @@ ${issuesText(lane)}`
 
 1. Read the issues and \`git diff ${base}...${build.branch}\`. Open other files only where the diff needs context.
 2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for; and that edge cases, error handling and existing callers are covered.
-3. Run only targeted tests for what you doubt. The builder already ran the full suite; rerun a slow suite only if the diff touches what it measures.
+3. Run only targeted tests for what you doubt. The full gate runs later, once per wave. ${NO_INSTALL}
 
 Verdict PASS or FIX. Each finding: file:line and the change needed. No praise, no summary. ${REPORT}
 
@@ -162,7 +180,7 @@ ${reviewBrief}`,
   for (let round = 1; review && review.verdict === 'FIX' && round <= MAX_FIX_ROUNDS; round++) {
     const findings = review.findings.map((f, n) => `${n + 1}. ${f}`).join('\n')
     const fix = await agent(
-      `You continue lane ${lane.id}. Work in ${build.worktree} on branch ${build.branch} (cd there for every command). A reviewer found the problems below. Fix them as new commits (never amend), rerun the affected tests, and report. Do not change the agreed tests unless a finding says one is wrong. ${REPORT}
+      `You continue lane ${lane.id}. Work in ${build.worktree} on branch ${build.branch} (cd there for every command). A reviewer found the problems below. Fix them as new commits (never amend) and rerun the targeted tests they touch. Do not change the agreed tests unless a finding says one is wrong. ${NO_INSTALL} ${WAITING} ${REPORT}
 
 Findings:
 ${findings}
@@ -213,23 +231,28 @@ while (pending.length) {
 
   const toMerge = outcomes.filter(o => o.status === 'ready')
   if (toMerge.length) {
+    const integration = `integrate-wave-${wave}`
     const m = await agent(
-      `Merge these finished lanes into ${base} in this checkout, one at a time, in this order. Never push.
+      `Integrate wave ${wave} into ${base}. Repository: ${root}. Never push.
 
+Lanes, in this order:
 ${toMerge.map(o => `- lane ${o.lane}: branch ${o.branch}, worktree ${o.worktree}`).join('\n')}
 
-For each lane:
-1. In its worktree: \`git rebase ${base}\`, then run the tests (${plan.test_commands}). If the rebase conflicts, run \`git rebase --abort\`; if tests fail, stop there. Either way, leave that lane unmerged with the reason and go on to the next one.
-2. In this checkout, on ${base}: \`git merge --no-ff <branch>\`.
-3. \`git worktree remove <worktree>\` and \`git branch -d <branch>\`.
+1. In ${root}: check that ${base} is checked out and \`git status --porcelain\` is empty. If not, stop and report every lane as failed with that reason.
+2. Create the integration worktree: \`git worktree add "${root}/.claude/worktrees/${integration}" -b ${integration} ${base}\`.
+3. In it, merge each lane branch in order with \`git merge --no-ff <branch>\`. If one conflicts, run \`git merge --abort\`, mark that lane failed ("merge conflict") and go on.
+4. Run the full gate once, in the integration worktree: ${plan.full_gate}
+   ${WAITING} ${NO_INSTALL}
+5. If the gate passes: in ${root}, \`git merge --ff-only ${integration}\`. Then remove the integration worktree and branch, and for each merged lane its worktree (\`git worktree remove\`) and branch (\`git branch -d\`).
+6. If the gate fails: if the failing tests clearly come from one lane's changes, mark that lane failed with the failing test names, rebuild the integration branch from ${base} without it, and run the gate once more. If that fails too, or the cause isn't clear, merge nothing and mark every remaining lane failed with the failing test names. Leave failed lanes' branches and worktrees in place.
 
-Report the lane ids you merged and, for the rest, why not. ${REPORT}`,
-      { label: `merge wave ${wave}`, phase: 'Merge', model: MODEL, effort: 'medium', schema: MERGE_SCHEMA },
+Report the lane ids merged into ${base} and, for the rest, why not. ${REPORT}`,
+      { label: `integrate wave ${wave}`, phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: MERGE_SCHEMA },
     )
     const failed = Object.fromEntries(((m && m.failed) || []).map(f => [f.lane, f.reason]))
     for (const o of toMerge) {
       if (m && m.merged.includes(o.lane)) { merged.add(o.lane); o.status = 'merged' }
-      else { o.status = 'not merged'; o.reason = failed[o.lane] || (m ? 'the merge agent did not report it' : 'the merge agent stopped') }
+      else { o.status = 'not merged'; o.reason = failed[o.lane] || (m ? 'the integration agent did not report it' : 'the integration agent stopped') }
     }
   }
   pending = pending.filter(id => !(id in results))

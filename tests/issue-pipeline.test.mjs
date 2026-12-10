@@ -8,7 +8,7 @@ const AsyncFunction = (async () => {}).constructor
 const run = (agent, args) => new AsyncFunction('agent', 'log', 'args', src)(agent, () => {}, args)
 
 const lane = (id, blocked = []) => ({ id, issues: [{ number: id.charCodeAt(0), title: 't' + id, what_to_build: 'w', criteria: ['c'] }], files: ['f' + id], blocked_by_lanes: blocked, docs_only: false })
-const plan = lanes => ({ base: 'main', test_commands: 'go test ./...', lanes, left_out: [] })
+const plan = lanes => ({ repo_root: '/repo', base: 'main', targeted_tests: 'go test ./pkg/...', full_gate: 'go test ./...', warnings: [], lanes, left_out: [] })
 
 // Fake agent: behaviour per label; records the order of labels.
 function fake(script) {
@@ -30,14 +30,21 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   const r = await run(agent, { issues: [1, 2] })
   assert.equal(r.mode, 'plan'); assert.deepEqual(r.plan, P); assert.deepEqual(calls, ['planner'])
   assert.ok((await run(agent, {})).error)
+  // Not started from a repository root: an error, no plan.
+  const outside = fake({ planner: { ...P, repo_root: '' } })
+  assert.match((await run(outside.agent, { issues: [1] })).error, /root of a git repository/)
+  // A plan from the older version (no full_gate) is refused before any agent starts.
+  const old = fake({})
+  const { full_gate, ...oldPlan } = plan([lane('A')])
+  assert.match((await run(old.agent, { plan: oldPlan })).error, /older version/); assert.equal(old.calls.length, 0)
 }
 
 // 2. Two independent lanes pass and merge in one wave; B waits for A.
 {
-  const { agent, calls } = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, merge: mergeAll })
+  const { agent, calls } = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
   const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('B', ['A'])]) })
   assert.deepEqual(r.lanes.map(l => l.status), ['merged', 'merged', 'merged'])
-  assert.ok(calls.indexOf('build B') > calls.indexOf('merge wave 1'), 'B must start after A merged')
+  assert.ok(calls.indexOf('build B') > calls.indexOf('integrate wave 1'), 'B must start after A merged')
 }
 
 // 3. A fix round that passes; then a lane that never passes stops after two rounds.
@@ -48,7 +55,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
     fix: built('A'),
     review: (p, o) => o.label === 'review A' ? { verdict: 'FIX', findings: ['x.go:1 bad'] } : { verdict: 'FIX', findings: ['y'] },
     recheck: (p, o) => o.label.startsWith('recheck A') ? { verdict: 'PASS', findings: [] } : { verdict: 'FIX', findings: ['still y'] },
-    merge: mergeAll,
+    integrate: mergeAll,
   })
   const r = await run(agent, { plan: plan([lane('A'), lane('Z')]) })
   const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
@@ -62,7 +69,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   const { agent } = fake({
     build: (p, o) => o.label === 'build S' ? { ...built('S'), status: 'stopped', notes: 'test was wrong' } : built(o.label.split(' ')[1]),
     review: { verdict: 'PASS', findings: [] },
-    merge: { merged: [], failed: [{ lane: 'A', reason: 'rebase conflict' }] },
+    integrate: { merged: [], failed: [{ lane: 'A', reason: 'rebase conflict' }] },
   })
   const r = await run(agent, { plan: plan([lane('A'), lane('S'), lane('B', ['A'])]) })
   const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
@@ -83,10 +90,24 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   let live = 0, peak = 0
   const { agent } = fake({
     build: async (p, o) => { live++; peak = Math.max(peak, live); await new Promise(r => setTimeout(r, 5)); live--; return built(o.label.split(' ')[1]) },
-    review: { verdict: 'PASS', findings: [] }, merge: mergeAll,
+    review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
   })
   const r = await run(agent, { plan: plan(['A', 'B', 'C', 'D', 'E', 'F'].map(id => lane(id))) })
   assert.equal(peak, 4); assert.ok(r.lanes.every(l => l.status === 'merged'))
+}
+
+// 7. One integration (full gate) per wave, on the cheap model; lanes start from the local base.
+{
+  const seen = []
+  const { agent, calls } = fake({
+    build: (p, o) => { seen.push(p); return built(o.label.split(' ')[1]) },
+    review: { verdict: 'PASS', findings: [] },
+    integrate: (p, o) => { assert.equal(o.model, 'haiku'); assert.match(p, /go test \.\/\.\.\./); return mergeAll(p) },
+  })
+  await run(agent, { plan: plan([lane('A'), lane('B'), lane('C')]) })
+  assert.equal(calls.filter(c => c.startsWith('integrate')).length, 1)
+  assert.ok(seen.every(p => /git switch -c lane-[ABC] main/.test(p)))
+  assert.ok(seen.every(p => !p.includes('go test ./...')), 'builders get targeted tests, not the full gate')
 }
 
 console.log('all workflow control-flow tests passed')
