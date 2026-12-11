@@ -1,14 +1,15 @@
 # engineering-workflow
 
-A Claude Code plugin with workflows for running software work: planning it, building it in parallel and reviewing it.
+A Claude Code plugin with workflows and skills for running software work: planning it, building it in parallel and reviewing it.
 
 ## What's inside
 
 | | What it does |
 |---|---|
 | `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch. |
+| `dod` skill | Walks through a repository, times its test commands, asks what it can't work out, and writes the definition of done that `issue-pipeline` reads. |
 
-The reasoning behind each workflow lives in [`docs/`](docs/), starting with [`docs/issue-pipeline.md`](docs/issue-pipeline.md).
+The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md) and [`docs/dod.md`](docs/dod.md).
 
 ## Install
 
@@ -66,7 +67,7 @@ Run `/workflows` at any time to watch the lanes.
 
 The planner takes each issue's contract from the newest `## Agent Brief` comment that Matt Pocock's `/triage` writes, or else from the body's "What to build", "Acceptance criteria" and "Blocked by" sections. It leaves out issues labelled `needs-triage`, `needs-info`, `ready-for-human` or `wontfix`. Criteria that can only be checked on CI, in a pull request or on another OS are not tested locally: they come back after the run as checks to post on the issue when it closes.
 
-Each repository can describe what "done" means in `docs/agents/definition-of-done.md`, next to the files `/setup-matt-pocock-skills` writes. When the file exists, the planner uses it instead of guessing from CLAUDE.md and the CI config:
+Each repository can describe what "done" means in a definition-of-done file. Run `/engineering-workflow:dod` in the repository to write it: the skill drafts it from the repo, times the test commands and asks you only what it can't work out. It puts the file next to the other agent docs (`docs/agents/definition-of-done.md` by default) and adds a pointer to it in CLAUDE.md's `## Agent skills` section, which the planner follows. When the file exists, the planner uses it instead of guessing from CLAUDE.md and the CI config. Its format:
 
 ```markdown
 # Definition of done
@@ -116,14 +117,15 @@ That copy doesn't update with the plugin; copy it again after you pull changes.
   marketplace.json      the marketplace, listing this repo as its one plugin
   plugin.json           the plugin manifest
 workflows/<name>.js     one script per workflow, run as /engineering-workflow:<name>
+skills/<name>/SKILL.md  one folder per skill, run as /engineering-workflow:<name>
 tests/<name>.test.mjs   control-flow tests for each workflow, with a fake agent()
-docs/<name>.md          the reasoning behind each workflow
+docs/<name>.md          the reasoning behind each workflow and skill
 ```
 
-## Adding a workflow
+## Adding a workflow or skill
 
-1. Add `workflows/<name>.js`, starting with `export const meta = { name, description }` (plain literals only).
-2. Add `tests/<name>.test.mjs` and run it with `node tests/<name>.test.mjs workflows/<name>.js`.
+1. Add `workflows/<name>.js`, starting with `export const meta = { name, description }` (plain literals only), or `skills/<name>/SKILL.md` with `name` and `description` frontmatter. Use a skill when the job needs to ask the user questions partway through: a workflow can't.
+2. For a workflow, add `tests/<name>.test.mjs` and run it with `node tests/<name>.test.mjs workflows/<name>.js`.
 3. Write `docs/<name>.md`: what it replaces, the decisions and why, and what is not verified yet.
 4. Add a row to the table at the top of this README.
 5. Run `claude plugin validate .` before you push.

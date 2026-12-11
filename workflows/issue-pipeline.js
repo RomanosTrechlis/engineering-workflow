@@ -111,7 +111,7 @@ if (!A.plan) {
    - Different lanes must not touch the same files.
    - blocked_by_lanes lists the lanes holding issues that block this lane's issues.
 5. base: the current branch (\`git branch --show-current\`).
-6. Tests and the definition of done. If docs/agents/definition-of-done.md exists, it is authoritative: take full_gate from its gate and slow checks, the after-push checks from its after-push section, and done_rules from its other rules (docs, changelog and the like). Otherwise work them out from CLAUDE.md, the README and CI config, set done_rules to [], and add a warning that the repo has no definition of done.
+6. Tests and the definition of done. Find the definition of done: the "### Definition of done" entry in the "## Agent skills" section of CLAUDE.md or AGENTS.md names the file; without that entry, try docs/agents/definition-of-done.md. If the file exists, it is authoritative: full_gate is its "## Gate" commands followed by its "## Slow checks" commands, the after-push checks are its "## After push" items, and done_rules are its "## Rules". Otherwise work these out from CLAUDE.md, the README and CI config, set done_rules to [], and add a warning that the repo has no definition of done and that /engineering-workflow:dod writes one.
    - targeted_tests: how to run only the tests for one module, class or test name. Builders use this.
    - full_gate: the full check this repo requires before merging (full test suite, lint, slow suites). It runs once per wave.
    Commands only: no preconditions in these fields.

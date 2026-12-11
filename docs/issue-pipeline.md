@@ -172,7 +172,7 @@ The two real runs showed that issue quality now limits the pipeline: criteria un
 
 ### A definition of done per repository
 
-The planner used to work out each repository's full gate from CLAUDE.md and the CI config, and once missed a screenshot check. When a repository has `docs/agents/definition-of-done.md` (format in the README), the planner takes the gate, the slow checks, the after-push checks and the other rules from it. The other rules, such as docs and changelog updates, go to every builder and reviewer. Without the file, the planner warns.
+The planner used to work out each repository's full gate from CLAUDE.md and the CI config, and once missed a screenshot check. When a repository has a definition-of-done file, written by the `dod` skill and found through the `### Definition of done` pointer in CLAUDE.md (falling back to `docs/agents/definition-of-done.md`), the planner takes the gate, the slow checks, the after-push checks and the other rules from it. The other rules, such as docs and changelog updates, go to every builder and reviewer. Without the file, the planner warns.
 
 ### Splitting issues is a different tool
 
