@@ -110,4 +110,17 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.ok(seen.every(p => !p.includes('go test ./...')), 'builders get targeted tests, not the full gate')
 }
 
+// 8. The integrator may report branch names ("lane-A"): they still count as merged, and a failed lane keeps its reason.
+{
+  const { agent } = fake({
+    build: (p, o) => built(o.label.split(' ')[1]),
+    review: { verdict: 'PASS', findings: [] },
+    integrate: { merged: ['lane-A'], failed: [{ lane: 'lane-C', reason: 'merge conflict' }] },
+  })
+  const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('B', ['A'])]) })
+  const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
+  assert.equal(by.A.status, 'merged'); assert.equal(by.C.reason, 'merge conflict')
+  assert.notEqual(by.B.status, 'skipped', 'B depends on A, which merged')
+}
+
 console.log('all workflow control-flow tests passed')

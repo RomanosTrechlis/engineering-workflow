@@ -246,10 +246,13 @@ ${toMerge.map(o => `- lane ${o.lane}: branch ${o.branch}, worktree ${o.worktree}
 5. If the gate passes: in ${root}, \`git merge --ff-only ${integration}\`. Then remove the integration worktree and branch, and for each merged lane its worktree (\`git worktree remove\`) and branch (\`git branch -d\`).
 6. If the gate fails: if the failing tests clearly come from one lane's changes, mark that lane failed with the failing test names, rebuild the integration branch from ${base} without it, and run the gate once more. If that fails too, or the cause isn't clear, merge nothing and mark every remaining lane failed with the failing test names. Leave failed lanes' branches and worktrees in place.
 
-Report the lane ids merged into ${base} and, for the rest, why not. ${REPORT}`,
+Report the lane ids merged into ${base} (the bare ids, such as "A", not branch names) and, for the rest, why not. ${REPORT}`,
       { label: `integrate wave ${wave}`, phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: MERGE_SCHEMA },
     )
-    const failed = Object.fromEntries(((m && m.failed) || []).map(f => [f.lane, f.reason]))
+    // The agent sometimes reports branch names ("lane-A") instead of ids ("A").
+    const laneId = x => String(x).replace(/^lane[- ]/i, '')
+    if (m) m.merged = (m.merged || []).map(laneId)
+    const failed = Object.fromEntries(((m && m.failed) || []).map(f => [laneId(f.lane), f.reason]))
     for (const o of toMerge) {
       if (m && m.merged.includes(o.lane)) { merged.add(o.lane); o.status = 'merged' }
       else { o.status = 'not merged'; o.reason = failed[o.lane] || (m ? 'the integration agent did not report it' : 'the integration agent stopped') }
