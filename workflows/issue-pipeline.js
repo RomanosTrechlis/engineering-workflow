@@ -121,7 +121,7 @@ if (!A.plan) {
   return {
     mode: 'plan',
     plan,
-    next: 'First show the user the warnings and help settle them. Then show the lanes as one table (lane, issues, files, blocked by, docs-only) and the left-out issues with reasons. If the user approves, run issue-pipeline again with args {plan: <this plan object, with any changes they asked for>}. That run builds, reviews and merges every lane into the local base branch; it never pushes or closes issues.',
+    next: 'First show the user the warnings and help settle them. Then show the lanes as one table (lane, issues, files, blocked by, docs-only) and the left-out issues with reasons. If the user approves, run issue-pipeline again by name with args {plan: <this plan object, with any changes they asked for>}. Pass the plan in args: do not copy the script or paste the plan into it, because a copy misses plugin fixes and makes a resumed run repeat finished work. That run builds, reviews and merges every lane into the local base branch; it never pushes or closes issues.',
   }
 }
 
@@ -223,11 +223,14 @@ while (pending.length) {
   wave++
   log(`Wave ${wave}: lanes ${runnable.join(', ')}`)
 
+  // A pool: the next lane starts as soon as any running lane finishes, not when a whole group has.
   const outcomes = []
-  for (let i = 0; i < runnable.length; i += MAX_PARALLEL_LANES) {
-    const group = runnable.slice(i, i + MAX_PARALLEL_LANES)
-    outcomes.push(...await Promise.all(group.map(id => runLane(byId[id]))))
+  let nextLane = 0
+  const worker = async () => {
+    while (nextLane < runnable.length) outcomes.push(await runLane(byId[runnable[nextLane++]]))
   }
+  await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL_LANES, runnable.length) }, worker))
+  outcomes.sort((a, b) => runnable.indexOf(a.lane) - runnable.indexOf(b.lane)) // merge in plan order
   for (const o of outcomes) results[o.lane] = o
 
   const toMerge = outcomes.filter(o => o.status === 'ready')

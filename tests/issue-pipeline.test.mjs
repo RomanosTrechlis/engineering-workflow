@@ -123,4 +123,22 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.notEqual(by.B.status, 'skipped', 'B depends on A, which merged')
 }
 
+// 9. Lanes run as a pool: a fifth lane starts as soon as any of the first four finishes, not after the slowest.
+{
+  const events = []
+  const { agent } = fake({
+    build: async (p, o) => {
+      const id = o.label.split(' ')[1]
+      events.push('start ' + id)
+      await new Promise(r => setTimeout(r, id === 'A' ? 60 : 5))
+      events.push('end ' + id)
+      return built(id)
+    },
+    review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
+  })
+  const r = await run(agent, { plan: plan(['A', 'B', 'C', 'D', 'E'].map(id => lane(id))) })
+  assert.ok(events.indexOf('start E') < events.indexOf('end A'), 'E must not wait for the slowest lane A')
+  assert.deepEqual(r.lanes.map(l => l.status), ['merged', 'merged', 'merged', 'merged', 'merged'])
+}
+
 console.log('all workflow control-flow tests passed')

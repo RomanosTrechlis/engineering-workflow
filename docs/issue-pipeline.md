@@ -99,7 +99,17 @@ Because a run can't pause for approval, the pipeline runs twice. The first run (
 
 A lane is one branch in its own git worktree, worked by one builder and then one reviewer. Issues that touch the same files share a lane, because running them in parallel would only produce merge conflicts, and sharing saves a builder and a reviewer start-up. Issues that don't share files still get lanes of their own, so parallelism is kept where it is real. Issues can stay as small as you like for tracking; the fixed cost is paid per lane, not per issue.
 
-Lanes run in waves: a lane starts once every lane it is blocked by has merged, and is skipped if one of them didn't merge. At most four lanes build at once, because every lane runs the test suite on the same machine.
+Lanes run in waves: a lane starts once every lane it is blocked by has merged, and is skipped if one of them didn't merge. At most four lanes build at once, because every lane runs tests on the same machine. They run as a pool: the next lane starts as soon as any running lane finishes, instead of waiting for the slowest of a group of four.
+
+### Pass the plan in, never copy the script
+
+In both real runs, the orchestrating session copied the workflow script and pasted the plan into the copy instead of passing it as `args`. The copy missed a plugin fix made in the meantime, and resuming it repeated finished work, because a resume replays only an unchanged script. The plan run's instructions to Claude now say to pass the plan in `args` and run the workflow by name.
+
+### Cache lifetime for slow test suites
+
+Workflow agents keep their prompt cache for five minutes, so any wait longer than that makes the next turn rewrite the agent's whole context. In the Android run, those rewrites were 38% of the main run's cost. Claude Code's `subagentPromptCacheTtl` setting keeps the cache for an hour instead. That makes cache writes dearer ($4 instead of $2.50 per million on Sonnet 5.5), but long waits no longer throw the cache away.
+
+So set `"subagentPromptCacheTtl": "1h"` in the settings of repositories whose test runs take more than about five minutes, and leave fast repositories on the default. It is a Claude Code setting, not something a workflow script can choose per agent.
 
 ### Agents instead of separate sessions
 

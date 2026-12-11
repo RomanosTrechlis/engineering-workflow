@@ -62,6 +62,16 @@ Plugin workflows are named after the plugin, so the command is `/engineering-wor
 
 Run `/workflows` at any time to watch the lanes.
 
+### Slow test suites
+
+If a repository's tests take more than about five minutes, add this to its `.claude/settings.local.json`:
+
+```json
+{ "subagentPromptCacheTtl": "1h" }
+```
+
+Workflow agents otherwise lose their prompt cache during long test runs and pay to rebuild it. [`docs/issue-pipeline.md`](docs/issue-pipeline.md) has the numbers.
+
 ### A shorter command
 
 To run it as plain `/issue-pipeline`, copy the script into your personal workflows folder:
