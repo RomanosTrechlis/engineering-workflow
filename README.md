@@ -62,6 +62,33 @@ Plugin workflows are named after the plugin, so the command is `/engineering-wor
 
 Run `/workflows` at any time to watch the lanes.
 
+### Issues and the definition of done
+
+The planner takes each issue's contract from the newest `## Agent Brief` comment that Matt Pocock's `/triage` writes, or else from the body's "What to build", "Acceptance criteria" and "Blocked by" sections. It leaves out issues labelled `needs-triage`, `needs-info`, `ready-for-human` or `wontfix`. Criteria that can only be checked on CI, in a pull request or on another OS are not tested locally: they come back after the run as checks to post on the issue when it closes.
+
+Each repository can describe what "done" means in `docs/agents/definition-of-done.md`, next to the files `/setup-matt-pocock-skills` writes. When the file exists, the planner uses it instead of guessing from CLAUDE.md and the CI config:
+
+```markdown
+# Definition of done
+
+## Gate
+Commands that must pass before merging, in order:
+- `go vet ./...`
+- `go test ./...`
+
+## Slow checks
+Part of the gate, but take more than about five minutes:
+- `./gradlew :app:verifyRoborazziDebug`
+
+## After push
+Checked on CI or in a pull request, not locally:
+- Linux CI passes
+
+## Rules
+- Update the docs page when a command's behaviour changes.
+- Add a CHANGELOG entry for user-visible changes.
+```
+
 ### Slow test suites
 
 If a repository's tests take more than about five minutes, add this to its `.claude/settings.local.json`:

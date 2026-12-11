@@ -13,12 +13,13 @@ const strs = { type: 'array', items: str }
 
 const PLAN_SCHEMA = {
   type: 'object',
-  required: ['repo_root', 'base', 'targeted_tests', 'full_gate', 'warnings', 'lanes', 'left_out'],
+  required: ['repo_root', 'base', 'targeted_tests', 'full_gate', 'done_rules', 'warnings', 'lanes', 'left_out'],
   properties: {
     repo_root: str,
     base: str,
     targeted_tests: str,
     full_gate: str,
+    done_rules: strs,
     warnings: strs,
     lanes: {
       type: 'array',
@@ -31,8 +32,8 @@ const PLAN_SCHEMA = {
             type: 'array',
             items: {
               type: 'object',
-              required: ['number', 'title', 'what_to_build', 'criteria'],
-              properties: { number: { type: 'integer' }, title: str, what_to_build: str, criteria: strs },
+              required: ['number', 'title', 'what_to_build', 'criteria', 'out_of_scope', 'after_push'],
+              properties: { number: { type: 'integer' }, title: str, what_to_build: str, criteria: strs, out_of_scope: strs, after_push: strs },
             },
           },
           files: strs,
@@ -95,12 +96,13 @@ if (!A.plan) {
     `Plan an issue pipeline run for ${which}. Change nothing: read only.
 
 0. Run \`git rev-parse --show-toplevel\`. If this isn't a git repository, or the current directory isn't its top level, set repo_root to "" and stop. Otherwise set repo_root to that path.
-1. Read each issue with \`gh issue view <n> --json number,title,body,labels,state\` (for a label or milestone, list them first with \`gh issue list\`).
-   - What to build: the "## What to build" section, or a one-paragraph summary of the body if there is none.
-   - Acceptance criteria: the checklist under "## Acceptance criteria".
+1. Read each issue with \`gh issue view <n> --json number,title,body,labels,state,comments\` (for a label or milestone, list them first with \`gh issue list\`).
+   - If a comment starts with "## Agent Brief" (written by triage), the newest such comment is the contract: take What to build from its desired behaviour, the acceptance criteria and the out-of-scope list from it. The body is background.
+   - Otherwise use the body. What to build: the "## What to build" section, or a one-paragraph summary of the body. Acceptance criteria: the checklist under "## Acceptance criteria" (or "## Done when"). Out of scope: an "Out of scope" list, if any.
+   - after_push: move every criterion that can only be checked on CI, in a pull request, on another operating system or after a release out of the criteria and into after_push. Also add the definition of done's after-push checks (step 6) that apply to the issue.
    - Blocked by: issue numbers under "## Blocked by"; if there is no such section, try \`gh api repos/{owner}/{repo}/issues/<n>/dependencies/blocked_by --jq '.[].number'\`, and if that fails treat it as unblocked.
    - Docs-only: the change touches only docs, comments or text, no behaviour.
-2. Leave an issue out, with the reason, if it is closed, has no acceptance criteria and isn't docs-only, or is blocked by an open issue outside this batch.
+2. Leave an issue out, with the reason, if it is closed, has no acceptance criteria and isn't docs-only, is blocked by an open issue outside this batch, or carries the triage label needs-triage, needs-info, ready-for-human or wontfix. If an issue has no ready-for-agent label, keep it but add a warning.
 3. For each remaining issue, find the files it will likely touch by searching the code.
 4. Group the issues into lanes, ids "A", "B", "C", …:
    - Issues that touch the same files share a lane, ordered blockers first.
@@ -109,7 +111,7 @@ if (!A.plan) {
    - Different lanes must not touch the same files.
    - blocked_by_lanes lists the lanes holding issues that block this lane's issues.
 5. base: the current branch (\`git branch --show-current\`).
-6. Tests, from CLAUDE.md, the README and CI config:
+6. Tests and the definition of done. If docs/agents/definition-of-done.md exists, it is authoritative: take full_gate from its gate and slow checks, the after-push checks from its after-push section, and done_rules from its other rules (docs, changelog and the like). Otherwise work them out from CLAUDE.md, the README and CI config, set done_rules to [], and add a warning that the repo has no definition of done.
    - targeted_tests: how to run only the tests for one module, class or test name. Builders use this.
    - full_gate: the full check this repo requires before merging (full test suite, lint, slow suites). It runs once per wave.
    Commands only: no preconditions in these fields.
@@ -128,16 +130,23 @@ if (!A.plan) {
 // ---------- Second run: build, review, merge ----------
 
 const plan = A.plan
-if (!plan.repo_root || !plan.full_gate || !plan.targeted_tests) {
-  return { error: 'This plan has no repo_root, full_gate or targeted_tests, so it comes from an older version of the workflow. Plan again.' }
+if (!plan.repo_root || !plan.full_gate || !plan.targeted_tests || !Array.isArray(plan.done_rules)) {
+  return { error: 'This plan is missing fields that the build run needs (repo_root, full_gate, targeted_tests or done_rules), so it comes from an older version of the workflow. Plan again.' }
 }
 const base = plan.base
 const root = plan.repo_root
 
+const list = xs => (xs || []).map(x => '- ' + x).join('\n')
+const doneRules = plan.done_rules.length ? `\nThis repo's definition of done also requires:\n${list(plan.done_rules)}` : ''
+
 function issuesText(lane) {
-  return lane.issues.map(i =>
-    `#${i.number} ${i.title}\nWhat to build: ${i.what_to_build}\nAcceptance criteria:\n${i.criteria.map(c => '- ' + c).join('\n') || '- (docs-only)'}`,
-  ).join('\n\n')
+  return lane.issues.map(i => [
+    `#${i.number} ${i.title}`,
+    `What to build: ${i.what_to_build}`,
+    `Acceptance criteria:\n${list(i.criteria) || '- (docs-only)'}`,
+    i.out_of_scope && i.out_of_scope.length ? `Out of scope (do not change):\n${list(i.out_of_scope)}` : '',
+    i.after_push && i.after_push.length ? `Checked after push, not here (do not write tests for these):\n${list(i.after_push)}` : '',
+  ].filter(Boolean).join('\n')).join('\n\n') + doneRules
 }
 
 async function runLane(lane) {
@@ -169,7 +178,7 @@ ${issuesText(lane)}`
     `You review one branch against the GitHub issues it implements. You never edit files: you are the independent second look.
 
 1. Read the issues and \`git diff ${base}...${build.branch}\`. Open other files only where the diff needs context.
-2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for; and that edge cases, error handling and existing callers are covered.
+2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for and nothing listed as out of scope was changed; that the definition of done's rules are followed; and that edge cases, error handling and existing callers are covered.
 3. Run only targeted tests for what you doubt. The full gate runs later, once per wave. ${NO_INSTALL}
 
 Verdict PASS or FIX. Each finding: file:line and the change needed. No praise, no summary. ${REPORT}
@@ -268,6 +277,10 @@ Report the lane ids merged into ${base} (the bare ids, such as "A", not branch n
 return {
   mode: 'run',
   base,
-  lanes: plan.lanes.map(l => ({ ...results[l.id], issues: l.issues.map(i => i.number) })),
-  next: 'Summarise per lane for the user: issues, status, and the reason for anything not merged. Then ask once before pushing and closing the merged issues; never close or edit a parent issue.',
+  lanes: plan.lanes.map(l => ({
+    ...results[l.id],
+    issues: l.issues.map(i => i.number),
+    after_push: l.issues.filter(i => i.after_push && i.after_push.length).map(i => ({ issue: i.number, checks: i.after_push })),
+  })),
+  next: 'Summarise per lane for the user: issues, status, and the reason for anything not merged. Then ask once before pushing and closing the merged issues; never close or edit a parent issue. When closing an issue that has after_push checks, post them on it as a checklist comment to verify after the push, and open a follow-up issue for any check that then fails.',
 }

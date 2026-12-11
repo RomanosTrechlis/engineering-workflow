@@ -8,7 +8,7 @@ const AsyncFunction = (async () => {}).constructor
 const run = (agent, args) => new AsyncFunction('agent', 'log', 'args', src)(agent, () => {}, args)
 
 const lane = (id, blocked = []) => ({ id, issues: [{ number: id.charCodeAt(0), title: 't' + id, what_to_build: 'w', criteria: ['c'] }], files: ['f' + id], blocked_by_lanes: blocked, docs_only: false })
-const plan = lanes => ({ repo_root: '/repo', base: 'main', targeted_tests: 'go test ./pkg/...', full_gate: 'go test ./...', warnings: [], lanes, left_out: [] })
+const plan = lanes => ({ repo_root: '/repo', base: 'main', targeted_tests: 'go test ./pkg/...', full_gate: 'go test ./...', done_rules: [], warnings: [], lanes, left_out: [] })
 
 // Fake agent: behaviour per label; records the order of labels.
 function fake(script) {
@@ -139,6 +139,31 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   const r = await run(agent, { plan: plan(['A', 'B', 'C', 'D', 'E'].map(id => lane(id))) })
   assert.ok(events.indexOf('start E') < events.indexOf('end A'), 'E must not wait for the slowest lane A')
   assert.deepEqual(r.lanes.map(l => l.status), ['merged', 'merged', 'merged', 'merged', 'merged'])
+}
+
+// 10. Out of scope, after-push checks and the definition of done reach the builder and reviewer;
+//     after-push checks come back in the result; a plan without done_rules is refused.
+{
+  const prompts = {}
+  const { agent } = fake({
+    build: (p, o) => { prompts.build = p; return built('A') },
+    review: (p, o) => { prompts.review = p; return { verdict: 'PASS', findings: [] } },
+    integrate: mergeAll,
+  })
+  const L = lane('A')
+  L.issues[0] = { ...L.issues[0], criteria: ['parses CRLF'], out_of_scope: ['the CLI flags'], after_push: ['passes on Linux CI'] }
+  const P = { ...plan([L]), done_rules: ['update CHANGELOG.md'] }
+  const r = await run(agent, { plan: P })
+  for (const k of ['build', 'review']) {
+    assert.match(prompts[k], /Out of scope \(do not change\):\n- the CLI flags/)
+    assert.match(prompts[k], /Checked after push, not here[^\n]*\n- passes on Linux CI/)
+    assert.match(prompts[k], /definition of done also requires:\n- update CHANGELOG\.md/)
+  }
+  assert.ok(!/Acceptance criteria:\n[^]*passes on Linux CI[^]*Out of scope/.test(prompts.build), 'after-push checks are not acceptance criteria')
+  assert.deepEqual(r.lanes[0].after_push, [{ issue: L.issues[0].number, checks: ['passes on Linux CI'] }])
+  const { done_rules, ...older } = plan([lane('A')])
+  const none = fake({})
+  assert.match((await run(none.agent, { plan: older })).error, /older version/); assert.equal(none.calls.length, 0)
 }
 
 console.log('all workflow control-flow tests passed')

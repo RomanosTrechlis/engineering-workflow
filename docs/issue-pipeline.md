@@ -161,6 +161,19 @@ The planner had put preconditions, such as "the local base is 68 commits behind"
 
 The planner also checks that it was started from the repository's root. The build run refuses a plan without these fields, so a plan from the older version can't run.
 
+### Issues: triage briefs, out of scope, after-push checks
+
+The two real runs showed that issue quality now limits the pipeline: criteria under different headings or only in a comment, criteria that can only be checked on CI, and issues with open design questions. The pipeline now leans on Matt Pocock's triage instead of inventing its own format:
+
+- **The triage brief is the contract.** Triage posts its "## Agent Brief" as a comment on purpose and treats it as authoritative. The planner reads comments and uses the newest brief when there is one. Otherwise it uses the body, accepting "Done when" as well as "Acceptance criteria".
+- **Out of scope travels with the issue.** The brief's out-of-scope list goes to the builder ("do not change") and to the reviewer, who flags any change to it.
+- **After-push checks are separated.** A criterion that can only be checked on CI, in a pull request or on another OS would otherwise stall a lane. The planner moves such criteria to `after_push`, builders don't test them, and the run returns them so that they can be posted as a checklist when the issue closes.
+- **Triage labels are respected.** Issues labelled `needs-triage`, `needs-info`, `ready-for-human` or `wontfix` are left out. Issues without `ready-for-agent` still run, with a warning.
+
+### A definition of done per repository
+
+The planner used to work out each repository's full gate from CLAUDE.md and the CI config, and once missed a screenshot check. When a repository has `docs/agents/definition-of-done.md` (format in the README), the planner takes the gate, the slow checks, the after-push checks and the other rules from it. The other rules, such as docs and changelog updates, go to every builder and reviewer. Without the file, the planner warns.
+
 ### Splitting issues is a different tool
 
 Splitting needs the design discussion and the user's judgment, so it belongs in the design session. The `to-tickets` skill (from Matt Pocock's skills) already does it. The pipeline only needs each issue to carry:
@@ -190,6 +203,7 @@ An estimate, not a measurement, for a run like the first one:
 ## Not verified yet
 
 - A real run of this version. The first real run used the version before the *(after the first run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- Whether the planner reliably finds and uses triage briefs and the definition-of-done file: that is the planner's judgment, which the control-flow tests can't check.
 - Whether the Haiku integration agent works out correctly which lane broke a failing gate. It has run on Haiku and merged cleanly, but no gate has failed yet.
 - That the plugin workflow registers as `/engineering-workflow:issue-pipeline` in every Claude Code surface, including the desktop app.
 - Reading GitHub's native issue dependencies (`/issues/{n}/dependencies/blocked_by`) on a real repository.
