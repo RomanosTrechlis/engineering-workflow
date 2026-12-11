@@ -105,6 +105,7 @@ if (!A.plan) {
 4. Group the issues into lanes, ids "A", "B", "C", …:
    - Issues that touch the same files share a lane, ordered blockers first.
    - Bundle tiny related issues into one lane: a lane should be one change a reviewer can read in about five minutes.
+   - Bundle docs-only issues too: put up to four docs-only issues that block nothing in this batch into one lane, grouped by topic, even when they edit different files. Give a docs page its own lane only when it is large. Every lane starts a builder and a reviewer, and often a fix and a recheck, each costing about 77k tokens before it reads a file.
    - Different lanes must not touch the same files.
    - blocked_by_lanes lists the lanes holding issues that block this lane's issues.
 5. base: the current branch (\`git branch --show-current\`).

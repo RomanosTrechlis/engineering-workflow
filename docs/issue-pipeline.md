@@ -56,6 +56,28 @@ What it said:
 
 The decisions below marked *(after the first run)* come from these findings.
 
+## What the second real run showed
+
+Sixteen issues on a Go command-line tool, eight of them docs pages, with the gate-per-wave version.
+
+| | Time | Cost | Tokens |
+|---|---|---|---|
+| Two plan runs (issues were added after the first) | 13 min | $1.41 | 2.5M |
+| Build run, wave 1: four lanes, eight issues | 11 min | $3.53 | 9.7M |
+| The same run, resumed after a bug | 9 min | $2.12 | 6.4M |
+| Second build run: eight docs lanes | 17 min | $8.22 | 20.6M |
+| Orchestrating session, pipeline part | — | $1.05 | 3.3M |
+| **Total** | **~1 hour** | **$16.33** | **42.5M** |
+
+About $1 per issue, against $5 per issue in the old process.
+
+What it said:
+
+1. **The integration step worked.** It merged each wave and ran the gate once, in about three minutes, on Haiku.
+2. **The integrator reported lanes by branch name** ("lane-A" instead of "A"). The script counted them as not merged and skipped every lane that depended on them. The script now accepts both forms.
+3. **Agent start-up is now the biggest fixed cost.** 45 agents each started at about 77k tokens, which was $3.94 (26%); siblings sharing the cache saved about as much again. The planner had given each of the eight docs pages its own lane, so the docs alone took 26 agents. It now bundles small docs-only issues, up to four per lane.
+4. **A second review can catch what the first missed.** The resume re-ran the wave-1 reviews, and one of them found a real problem that the first review had passed.
+
 ## Decisions
 
 ### A workflow, so the plan lives in code
@@ -158,7 +180,7 @@ An estimate, not a measurement, for a run like the first one:
 ## Not verified yet
 
 - A real run of this version. The first real run used the version before the *(after the first run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
-- Whether Haiku handles the integration step well, especially working out which lane broke a failing gate.
+- Whether the Haiku integration agent works out correctly which lane broke a failing gate. It has run on Haiku and merged cleanly, but no gate has failed yet.
 - That the plugin workflow registers as `/engineering-workflow:issue-pipeline` in every Claude Code surface, including the desktop app.
 - Reading GitHub's native issue dependencies (`/issues/{n}/dependencies/blocked_by`) on a real repository.
 
