@@ -78,6 +78,35 @@ What it said:
 3. **Agent start-up is now the biggest fixed cost.** 45 agents each started at about 77k tokens, which was $3.94 (26%); siblings sharing the cache saved about as much again. The planner had given each of the eight docs pages its own lane, so the docs alone took 26 agents. It now bundles small docs-only issues, up to four per lane.
 4. **A second review can catch what the first missed.** The resume re-ran the wave-1 reviews, and one of them found a real problem that the first review had passed.
 
+## What the third real run showed
+
+Thirty-five issues for a new Go tool, built from an almost empty repository on Windows, with the definition-of-done version. 33 issues merged; one was left out because it needs the network, and one by the user.
+
+| | Time | Cost | Tokens |
+|---|---|---|---|
+| Plan run | 5 min | $0.63 | 1.0M |
+| Six build runs: 22 lanes, 116 agents | 14h15m, about 10h of it waiting | $46.44 | 113.5M |
+| Orchestrating session, pipeline part | — | $4.84 | 16.3M |
+| **Total** | | **$51.91** | **130.8M** |
+
+About $1.57 per issue. Builds were $20.50, reviews with their fix rounds $18.32, merge conflict resolution $5.27 and integration $2.35.
+
+What it said:
+
+1. **Most of the time was waiting for the user.** The first agent of each of the six build runs waited for a folder trust prompt: 75 minutes, 38 minutes, and 7h55m overnight. The repository was new and sat inside a folder that was already trusted, and a nested repository needs its own answer.
+2. **It took six runs instead of one**, for four reasons:
+   - The first merge refused to start, because the untracked `.claude/` folder (where the worktrees live) made the checkout look dirty in a repository with no `.gitignore`. Every lane after the first was skipped.
+   - In a new repository the planner's files are guesses. Two lanes whose guessed files didn't overlap conflicted, and the run had no way to resolve a conflict, so it skipped the 16 lanes behind one of them. The orchestrating session merged that lane by hand, then made the next lanes run one at a time to be safe.
+   - Four builders stopped because a test they had written first was wrong, and the rules forbade changing it.
+   - The permission check blocked a gate command that downloads code when it runs (`go run <module>@<version>`).
+3. **Resolving conflicts in the run works.** At the user's request, the orchestrating session wrapped the workflow in a script that sends a failed merge to a resolver agent, then to an independent check. It landed five of five failed merges at about $1 each, and the check caught a real bug in one resolution.
+4. **The plan was too long to pass as args.** At 49 KB it would have meant retyping about 13k tokens, so the orchestrating session generated a wrapper from the plan run's output file instead.
+5. **The chain was 11 lanes deep.** To avoid conflicts, the planner made lanes wait for each other when they only added to the same lists, so most of the run went one lane at a time.
+6. **The definition of done carried through.** The gate and its seven rules reached every builder and reviewer, the gate's glossary check caught a forbidden word, and the after-push checks were posted on their issues at close.
+7. **Reviews still earned their place:** 15 of the 22 lanes needed a fix round.
+
+The decisions below marked *(after the third run)* come from these findings.
+
 ## Decisions
 
 ### A workflow, so the plan lives in code
@@ -99,11 +128,37 @@ Because a run can't pause for approval, the pipeline runs twice. The first run (
 
 A lane is one branch in its own git worktree, worked by one builder and then one reviewer. Issues that touch the same files share a lane, because running them in parallel would only produce merge conflicts, and sharing saves a builder and a reviewer start-up. Issues that don't share files still get lanes of their own, so parallelism is kept where it is real. Issues can stay as small as you like for tracking; the fixed cost is paid per lane, not per issue.
 
-Lanes run in waves: a lane starts once every lane it is blocked by has merged, and is skipped if one of them didn't merge. At most four lanes build at once, because every lane runs tests on the same machine. They run as a pool: the next lane starts as soon as any running lane finishes, instead of waiting for the slowest of a group of four.
+*(After the third run)* Lanes that only add entries to the same list, registry, docs page or test fixture list no longer wait for each other: the run resolves those conflicts, and in the third run that kind of ordering made the chain 11 waves deep. Lanes that rewrite the same functions or types still wait.
+
+Lanes run in waves: a lane starts once every lane it is blocked by has merged, and is skipped if one of them didn't merge, with the lane it waits for named however far down the chain. At most four lanes build at once, because every lane runs tests on the same machine. They run as a pool: the next lane starts as soon as any running lane finishes, instead of waiting for the slowest of a group of four.
 
 ### Pass the plan in, never copy the script
 
 In both real runs, the orchestrating session copied the workflow script and pasted the plan into the copy instead of passing it as `args`. The copy missed a plugin fix made in the meantime, and resuming it repeated finished work, because a resume replays only an unchanged script. The plan run's instructions to Claude now say to pass the plan in `args` and run the workflow by name.
+
+*(After the third run)* A plan of 49 KB is too long to retype into `args`. The instructions now allow a two-line wrapper, generated from the plan run's output file, that calls the workflow by name. That keeps plugin fixes, which a copy of the script would miss.
+
+### Merge conflicts are resolved in the run *(after the third run)*
+
+A lane that passed review but failed to merge, through a conflict or a failing gate, used to be dropped with every lane behind it. Now a resolver agent merges it onto the current base in a worktree of its own, keeping the behaviour and tests of both sides, and runs the gate. A separate agent checks the resolution with `git show --remerge-diff`, with up to two rework rounds, and a Haiku agent then fast-forwards the base. Lanes are resolved one at a time, because each lands on the base the next one starts from.
+
+Two failures are left for the user: a permission denial, which only the user can lift, and a checkout that isn't clean. The integration agent marks them with a `permission denied:` or `precondition:` reason so the script can tell them apart.
+
+### Builders may correct a wrong test of their own *(after the third run)*
+
+The tests-first rule said a builder must never change the tests it wrote first, so that it can't weaken them to make its code pass. In the third run, four builders stopped over tests that were plainly wrong, such as tests misquoting messages that existed before the lane, and each stop cost another run. A builder may now correct such a test in its own `test: correct …` commit and say what was wrong. It still must not weaken a criterion, and the reviewer checks every such commit against the issue.
+
+### Replanning a new repository *(after the third run)*
+
+In an almost empty repository the planner can only guess which files each lane will touch. The planner now sets `replan` for such a repository. After the first wave that merges, a replan agent looks at the code that wave created and regroups the lanes that haven't run: same issues, but new files, order and grouping. Because the issues don't change, it needs no approval. The script checks the result, which must cover every remaining issue exactly once with valid lane ids; otherwise the original lanes stay. It replans only once, because the first lanes set the structure, and each replan costs about as much as the plan run.
+
+### Restarting with the remaining plan *(after the third run)*
+
+When lanes don't merge, the result carries `remaining_plan`: the plan without the merged lanes, which are also removed from every `blocked_by_lanes`. Once the user has fixed the cause, the next run takes it as it is. Merged lanes aren't rebuilt, and stopped lanes continue from their branches. In the third run the orchestrating session rebuilt such plans by hand five times.
+
+### Set the repository up first *(after the third run)*
+
+The `setup-repo` skill prepares a repository once: folder trust, ignoring `.claude/worktrees/`, LF line endings, a definition of done and narrow permission rules for the gate (see [`setup-repo.md`](setup-repo.md)). As a safety net, the merge check now ignores untracked files, and the planner warns when `.claude/worktrees/` isn't ignored.
 
 ### Cache lifetime for slow test suites
 
@@ -200,9 +255,20 @@ An estimate, not a measurement, for a run like the first one:
 - **About $5–6 less.** Most of the $7.56 of cache rewrites came from builders and merges waiting on long test runs. Those waits now happen once per wave, in a small Haiku context.
 - **Neither false start would recur.** The base-branch problem is fixed, and a missing toolchain now stops a lane within minutes.
 
+## Expected effect of the changes after the third run
+
+An estimate, not a measurement, for a run like the third one:
+
+- **One build run instead of six.** With the repository trusted once, its first agents shouldn't wait at a trust prompt at all.
+- **About $2 less** in rebuilt lanes that had stopped, and no hand-built plans in the orchestrating session.
+- **More lanes side by side, and more resolutions.** A shorter chain runs more lanes in parallel; each conflict that causes costs about $1 to resolve.
+
 ## Not verified yet
 
-- A real run of this version. The first real run used the version before the *(after the first run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- A real run of this version. The third real run used the version before the *(after the third run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- That trusting the repository once stops the waits at the start of each run. That they were trust prompts comes from the user; that one answer covers the worktrees comes from how Claude Code saves trust, and hasn't been tested.
+- The resolution steps as written into the workflow. An ad hoc version ran five times in the third run; this one hasn't run.
+- Whether the replan agent, the looser lane ordering and builders' test corrections behave as intended: those are agents' judgment, which the control-flow tests can't check.
 - Whether the planner reliably finds and uses triage briefs and the definition-of-done file: that is the planner's judgment, which the control-flow tests can't check.
 - Whether the Haiku integration agent works out correctly which lane broke a failing gate. It has run on Haiku and merged cleanly, but no gate has failed yet.
 - That the plugin workflow registers as `/engineering-workflow:issue-pipeline` in every Claude Code surface, including the desktop app.

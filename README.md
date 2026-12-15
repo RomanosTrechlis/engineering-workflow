@@ -6,10 +6,11 @@ A Claude Code plugin with workflows and skills for running software work: planni
 
 | | What it does |
 |---|---|
-| `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch. |
+| `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch, resolving merge conflicts on the way. |
+| `setup-repo` skill | Gets a repository ready for pipeline runs that don't stop for you: checks the folder is trusted, ignores Claude Code's worktrees, keeps line endings LF, writes the definition of done (through `dod`) and adds narrow permission rules for the gate. |
 | `dod` skill | Walks through a repository, times its test commands, asks what it can't work out, and writes the definition of done that `issue-pipeline` reads. |
 
-The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md) and [`docs/dod.md`](docs/dod.md).
+The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md), [`docs/setup-repo.md`](docs/setup-repo.md) and [`docs/dod.md`](docs/dod.md).
 
 ## Install
 
@@ -50,6 +51,7 @@ or turn on auto-update for the marketplace under **Marketplaces** in `/plugin`.
 
 Plugin workflows are named after the plugin, so the command is `/engineering-workflow:issue-pipeline`. A workflow can't stop to ask you anything once it runs, so the pipeline runs twice: once to plan, once to build.
 
+0. **Set up the repository, once.** Run `/engineering-workflow:setup-repo` in a session started in the repository's root folder. It checks that Claude Code trusts the folder (if not, it tells you to accept the trust prompt once), adds `.claude/worktrees/` to `.gitignore`, keeps line endings LF, writes the definition of done if there is none, and proposes permission rules for the gate. Without this, a run can stop at a trust prompt or a blocked gate command and wait for you.
 1. **Write the issues.** In the session where you discussed the design, `/to-tickets` from Matt Pocock's skills breaks the plan into issues with acceptance criteria and "Blocked by" lists, which is what the pipeline reads. Any issue with an `## Acceptance criteria` checklist works.
 2. **Plan.** Open a new session in the repository's root folder (Sonnet is enough) and run:
 
@@ -58,7 +60,7 @@ Plugin workflows are named after the plugin, so the command is `/engineering-wor
    ```
 
    A planner reads the issues and returns the lanes, plus any warnings to settle first, such as your local branch being behind its remote. Nothing is changed. Claude shows you the warnings and the plan.
-3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch.
+3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, and from there it needs nothing from you. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch. A lane that conflicts goes to a resolver agent and an independent check instead of being dropped. In a new repository, where the planner could only guess the files, the run replans the remaining lanes once, after the first wave has created the structure. If something only you can fix stops a lane, such as a denied command, the result includes the remaining plan to run again.
 4. **Push.** Claude summarises the run and asks once before pushing and closing the issues.
 
 Run `/workflows` at any time to watch the lanes.
@@ -92,7 +94,7 @@ Checked on CI or in a pull request, not locally:
 
 ### Slow test suites
 
-If a repository's tests take more than about five minutes, add this to its `.claude/settings.local.json`:
+If a repository's tests take more than about five minutes, add this to its `.claude/settings.local.json` (`setup-repo` does it when the definition of done lists slow checks):
 
 ```json
 { "subagentPromptCacheTtl": "1h" }

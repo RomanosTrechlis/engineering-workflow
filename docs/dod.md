@@ -22,6 +22,10 @@ The skill drafts from the repository, then runs and times every gate command, an
 
 Any command over about five minutes is listed under Slow checks, with its time. That is also the point where workflow agents start losing their 5-minute prompt cache, so the skill suggests the 1-hour cache setting there and nowhere else.
 
+### Pin tools that the gate downloads
+
+In the third real pipeline run, the gate ran a linter with `go run <module>@<version>`, which downloads code each time it runs. Claude Code's permission check blocked it once in the middle of the run, and the merge waited for the user. The skill now suggests pinning such tools in the repository (`go get -tool` and `go tool <name>` for Go, a devDependency for Node, a pinned dev requirement for Python), so the gate no longer fetches code. It changes the gate only if the user agrees, because pinning adds a dependency to the repository.
+
 ### A fixed format
 
 The file always has the same four headings: Gate, Slow checks, After push and Rules. The planner reads them by name, so a free-form document would bring the guessing back. Empty sections stay, with `- None`, so that "nothing here" can't be confused with "forgot to say".
@@ -38,5 +42,5 @@ When the file exists, the skill keeps the user's wording, times the commands aga
 
 ## Not verified yet
 
-- A real run of the skill on a repository.
-- That the planner reliably follows the CLAUDE.md pointer and reads the four headings as intended.
+- A run of the skill since it started suggesting pinned tools. It has run once on a real repository, where the gate it wrote worked through a 35-issue pipeline run.
+- That the planner reliably follows the CLAUDE.md pointer and reads the four headings as intended. It did in the one run so far.

@@ -73,7 +73,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   })
   const r = await run(agent, { plan: plan([lane('A'), lane('S'), lane('B', ['A'])]) })
   const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
-  assert.equal(by.A.status, 'not merged'); assert.equal(by.A.reason, 'rebase conflict')
+  assert.equal(by.A.status, 'not merged'); assert.match(by.A.reason, /^rebase conflict/)
   assert.equal(by.S.status, 'stopped'); assert.equal(by.S.reason, 'test was wrong')
   assert.equal(by.B.status, 'skipped')
 }
@@ -119,7 +119,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   })
   const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('B', ['A'])]) })
   const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
-  assert.equal(by.A.status, 'merged'); assert.equal(by.C.reason, 'merge conflict')
+  assert.equal(by.A.status, 'merged'); assert.match(by.C.reason, /^merge conflict/)
   assert.notEqual(by.B.status, 'skipped', 'B depends on A, which merged')
 }
 
@@ -164,6 +164,100 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   const { done_rules, ...older } = plan([lane('A')])
   const none = fake({})
   assert.match((await run(none.agent, { plan: older })).error, /older version/); assert.equal(none.calls.length, 0)
+}
+
+// 11. A lane that fails to merge is resolved, checked and landed; its dependents then run.
+//     A rework round happens when the check asks for one. Permission denials are left alone.
+{
+  let checks = 0
+  const prompts = []
+  const { agent, calls } = fake({
+    build: (p, o) => built(o.label.split(' ')[1]),
+    review: { verdict: 'PASS', findings: [] },
+    integrate: (p, o) => o.label === 'integrate wave 1'
+      ? { merged: ['A'], failed: [{ lane: 'C', reason: 'merge conflict in cmd/main.go' }, { lane: 'D', reason: 'permission denied: go run x@v1' }] }
+      : mergeAll(p),
+    resolve: (p) => { prompts.push(p); return { status: 'done', worktree: '/repo/.claude/worktrees/resolve-C', commit: 'm1', tests: 'ok', notes: 'kept both' } },
+    check: () => (++checks === 1 ? { verdict: 'FIX', findings: ['x.go:3 lost a case'] } : { verdict: 'PASS', findings: [] }),
+    redo: { status: 'done', worktree: '/repo/.claude/worktrees/resolve-C', commit: 'm2', tests: 'ok', notes: 'restored' },
+    land: (p, o) => { assert.equal(o.model, 'haiku'); assert.match(p, /m2/); return { merged: true, notes: '' } },
+  })
+  const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('D'), lane('E', ['C']), lane('F', ['D'])]) })
+  const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
+  assert.equal(by.C.status, 'merged'); assert.equal(by.C.resolved, true)
+  assert.equal(by.E.status, 'merged', 'E runs once C is resolved')
+  assert.equal(by.D.status, 'not merged'); assert.ok(!calls.includes('resolve D'), 'permission denials are never resolved')
+  assert.equal(by.F.status, 'skipped')
+  assert.deepEqual(calls.filter(c => /^(resolve|check|redo|land) C/.test(c) || /^(check|redo) merge C/.test(c)), ['resolve C', 'check merge C', 'redo merge C (1)', 'check merge C', 'land C'])
+  assert.match(prompts[0], /merge conflict in cmd\/main\.go/)
+  // A resolution that never passes its check does not land.
+  const never = fake({
+    build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] },
+    integrate: { merged: [], failed: [{ lane: 'A', reason: 'merge conflict' }] },
+    resolve: { status: 'done', worktree: '/w', commit: 'm', tests: 'ok', notes: '' },
+    check: { verdict: 'FIX', findings: ['still wrong'] },
+    redo: { status: 'done', worktree: '/w', commit: 'm', tests: 'ok', notes: '' },
+  })
+  const r2 = await run(never.agent, { plan: plan([lane('A')]) })
+  assert.match(r2.lanes[0].reason, /resolving it failed: the resolution still fails review/)
+  assert.ok(!never.calls.includes('land A'))
+}
+
+// 12. Lanes behind a failed lane, however far down the chain, are skipped with the real reason;
+//     the result carries a remaining plan without the merged lanes, which a build run accepts.
+{
+  const { agent } = fake({
+    build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] },
+    integrate: (p) => p.includes('lane B:') ? { merged: [], failed: [{ lane: 'B', reason: 'permission denied: gate' }] } : mergeAll(p),
+  })
+  const r = await run(agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['B']), lane('D', ['C'])]) })
+  const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
+  assert.equal(by.D.status, 'skipped'); assert.doesNotMatch(by.D.reason, /cycle/); assert.match(by.D.reason, /lane C/)
+  assert.deepEqual(r.remaining_plan.lanes.map(l => [l.id, l.blocked_by_lanes]), [['B', []], ['C', ['B']], ['D', ['C']]])
+  const again = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
+  const r2 = await run(again.agent, { plan: r.remaining_plan })
+  assert.ok(r2.lanes.every(l => l.status === 'merged')); assert.equal(r2.remaining_plan, undefined)
+}
+
+// 13. Prompts: a builder may correct its own wrong test in a separate commit, the reviewer checks it,
+//     and the merge check ignores untracked files such as .claude/worktrees.
+{
+  const prompts = {}
+  const { agent } = fake({
+    build: (p) => { prompts.build = p; return built('A') },
+    review: (p) => { prompts.review = p; return { verdict: 'PASS', findings: [] } },
+    integrate: (p) => { prompts.integrate = p; return mergeAll(p) },
+  })
+  await run(agent, { plan: plan([lane('A')]) })
+  assert.match(prompts.build, /test: correct <what> \(#n\)/)
+  assert.match(prompts.review, /test: correct/)
+  assert.match(prompts.integrate, /git status --porcelain --untracked-files=no/)
+}
+
+// 14. A plan marked replan is replanned once, after the first wave that merges; the new lanes run.
+//     A replan that loses an issue is ignored.
+{
+  const replanPrompts = []
+  const { agent, calls } = fake({
+    build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
+    replan: (p) => { replanPrompts.push(p); return { lanes: [{ id: 'N', issues: ['B'.charCodeAt(0), 'C'.charCodeAt(0)], files: ['real.go'], blocked_by_lanes: ['A'], docs_only: false }], warnings: ['B and C share real.go'] } },
+  })
+  const r = await run(agent, { plan: { ...plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]), replan: true } })
+  assert.equal(calls.filter(c => c === 'replan').length, 1)
+  assert.ok(calls.indexOf('replan') > calls.indexOf('integrate wave 1') && calls.indexOf('replan') < calls.indexOf('build N'))
+  assert.deepEqual(r.lanes.map(l => [l.lane, l.status, l.issues]), [['A', 'merged', [65]], ['N', 'merged', [66, 67]]])
+  assert.deepEqual(r.replan_warnings, ['B and C share real.go'])
+  assert.match(replanPrompts[0], /#66/)
+  const lossy = fake({
+    build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
+    replan: { lanes: [{ id: 'N', issues: [66], files: [], blocked_by_lanes: ['A'], docs_only: false }], warnings: [] },
+  })
+  const r2 = await run(lossy.agent, { plan: { ...plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]), replan: true } })
+  assert.deepEqual(r2.lanes.map(l => l.lane), ['A', 'B', 'C'])
+  // Without replan, no replan agent.
+  const plain = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
+  await run(plain.agent, { plan: plan([lane('A'), lane('B', ['A'])]) })
+  assert.ok(!plain.calls.includes('replan'))
 }
 
 console.log('all workflow control-flow tests passed')

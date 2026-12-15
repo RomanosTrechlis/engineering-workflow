@@ -1,6 +1,6 @@
 export const meta = {
   name: 'issue-pipeline',
-  description: 'Run GitHub issues through tests-first builds and independent reviews in parallel lanes, then merge them locally. Start it from the repository root. Two runs: first with args {issues: [numbers]} (or {label} or {milestone}) to get a lane plan and any warnings to show the user; then, once the user approves it, with args {plan} set to that plan to build, review and merge. Never pushes or closes issues.',
+  description: 'Run GitHub issues through tests-first builds and independent reviews in parallel lanes, then merge them locally, resolving merge conflicts on the way. Start it from the repository root, after /engineering-workflow:setup-repo has prepared the repo once. Two runs: first with args {issues: [numbers]} (or {label} or {milestone}) to get a lane plan and any warnings to show the user; then, once the user approves it, with args {plan} set to that plan to build, review and merge. Never pushes or closes issues.',
 }
 
 const MODEL = 'sonnet'
@@ -13,7 +13,7 @@ const strs = { type: 'array', items: str }
 
 const PLAN_SCHEMA = {
   type: 'object',
-  required: ['repo_root', 'base', 'targeted_tests', 'full_gate', 'done_rules', 'warnings', 'lanes', 'left_out'],
+  required: ['repo_root', 'base', 'targeted_tests', 'full_gate', 'done_rules', 'warnings', 'replan', 'lanes', 'left_out'],
   properties: {
     repo_root: str,
     base: str,
@@ -21,6 +21,7 @@ const PLAN_SCHEMA = {
     full_gate: str,
     done_rules: strs,
     warnings: strs,
+    replan: { type: 'boolean' },
     lanes: {
       type: 'array',
       items: {
@@ -77,7 +78,39 @@ const MERGE_SCHEMA = {
   },
 }
 
+const RESOLVE_SCHEMA = {
+  type: 'object',
+  required: ['status', 'worktree', 'commit', 'tests', 'notes'],
+  properties: { status: { type: 'string', enum: ['done', 'stopped'] }, worktree: str, commit: str, tests: str, notes: str },
+}
+
+const LAND_SCHEMA = { type: 'object', required: ['merged', 'notes'], properties: { merged: { type: 'boolean' }, notes: str } }
+
+const REPLAN_SCHEMA = {
+  type: 'object',
+  required: ['lanes', 'warnings'],
+  properties: {
+    lanes: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['id', 'issues', 'files', 'blocked_by_lanes', 'docs_only'],
+        properties: { id: str, issues: { type: 'array', items: { type: 'integer' } }, files: strs, blocked_by_lanes: strs, docs_only: { type: 'boolean' } },
+      },
+    },
+    warnings: strs,
+  },
+}
+
+// Shared by the planner and the replan step.
+const LANE_RULES = `- Issues that change the same code share a lane, ordered blockers first.
+- Bundle tiny related issues into one lane: a lane should be one change a reviewer can read in about five minutes.
+- Bundle docs-only issues too: put up to four docs-only issues that block nothing in this batch into one lane, grouped by topic, even when they edit different files. Give a docs page its own lane only when it is large. Every lane starts a builder and a reviewer, and often a fix and a recheck, each costing about 77k tokens before it reads a file.
+- blocked_by_lanes lists the lanes holding issues that block this lane's issues, and any lane that rewrites the same functions or types, so the two never run side by side.
+- Lanes that only add entries to the same list, registry, command table, docs page or test fixture list may run in parallel: the run resolves those merge conflicts. Don't chain lanes for that, because every link in the chain costs a wave.`
+
 const REPORT = 'Report in the structured format only: no diffs, no logs.'
+const DENIED = 'If a command is denied by permissions, never rephrase it or route around it: stop and report the command.'
 const NO_INSTALL = 'If a command needs a toolchain that is missing here (a JDK, an SDK, a compiler, a service), stop at once and report it. Never install toolchains or move to another environment such as WSL or Docker: that is the user\'s call.'
 const WAITING = 'When a command runs for minutes, wait for it with one blocking command per check, for as long as your tool allows, instead of short polls: every check after a few idle minutes re-sends your whole context.'
 
@@ -105,17 +138,14 @@ if (!A.plan) {
 2. Leave an issue out, with the reason, if it is closed, has no acceptance criteria and isn't docs-only, is blocked by an open issue outside this batch, or carries the triage label needs-triage, needs-info, ready-for-human or wontfix. If an issue has no ready-for-agent label, keep it but add a warning.
 3. For each remaining issue, find the files it will likely touch by searching the code.
 4. Group the issues into lanes, ids "A", "B", "C", …:
-   - Issues that touch the same files share a lane, ordered blockers first.
-   - Bundle tiny related issues into one lane: a lane should be one change a reviewer can read in about five minutes.
-   - Bundle docs-only issues too: put up to four docs-only issues that block nothing in this batch into one lane, grouped by topic, even when they edit different files. Give a docs page its own lane only when it is large. Every lane starts a builder and a reviewer, and often a fix and a recheck, each costing about 77k tokens before it reads a file.
-   - Different lanes must not touch the same files.
-   - blocked_by_lanes lists the lanes holding issues that block this lane's issues.
+${LANE_RULES}
+   replan: true when the repository has little or no code yet, so the files above are guesses. The build run then replans the remaining lanes once, after its first wave merges, from the structure that wave created. Otherwise false.
 5. base: the current branch (\`git branch --show-current\`).
-6. Tests and the definition of done. Find the definition of done: the "### Definition of done" entry in the "## Agent skills" section of CLAUDE.md or AGENTS.md names the file; without that entry, try docs/agents/definition-of-done.md. If the file exists, it is authoritative: full_gate is its "## Gate" commands followed by its "## Slow checks" commands, the after-push checks are its "## After push" items, and done_rules are its "## Rules". Otherwise work these out from CLAUDE.md, the README and CI config, set done_rules to [], and add a warning that the repo has no definition of done and that /engineering-workflow:dod writes one.
+6. Tests and the definition of done. Find the definition of done: the "### Definition of done" entry in the "## Agent skills" section of CLAUDE.md or AGENTS.md names the file; without that entry, try docs/agents/definition-of-done.md. If the file exists, it is authoritative: full_gate is its "## Gate" commands followed by its "## Slow checks" commands, the after-push checks are its "## After push" items, and done_rules are its "## Rules". Otherwise work these out from CLAUDE.md, the README and CI config, set done_rules to [], and add a warning that the repo has no definition of done and that /engineering-workflow:setup-repo writes one.
    - targeted_tests: how to run only the tests for one module, class or test name. Builders use this.
    - full_gate: the full check this repo requires before merging (full test suite, lint, slow suites). It runs once per wave.
    Commands only: no preconditions in these fields.
-7. warnings: everything the user must know or do before the build run, such as the local base branch being behind its remote, open pull requests that overlap a lane, repo rules this pipeline bends (for example local merges instead of pull requests), or a missing toolchain. Check that the targeted test command can run here at all.`,
+7. warnings: everything the user must know or do before the build run, such as the local base branch being behind its remote, open pull requests that overlap a lane, repo rules this pipeline bends (for example local merges instead of pull requests), or a missing toolchain. Check that the targeted test command can run here at all. If \`git check-ignore -q .claude/worktrees/x\` fails, warn that the repo isn't set up for pipeline runs and that /engineering-workflow:setup-repo prepares it.`,
     { label: 'planner', phase: 'Plan', model: MODEL, effort: 'high', schema: PLAN_SCHEMA },
   )
   if (!plan) return { error: 'The planner stopped without a plan.' }
@@ -123,7 +153,7 @@ if (!A.plan) {
   return {
     mode: 'plan',
     plan,
-    next: 'First show the user the warnings and help settle them. Then show the lanes as one table (lane, issues, files, blocked by, docs-only) and the left-out issues with reasons. If the user approves, run issue-pipeline again by name with args {plan: <this plan object, with any changes they asked for>}. Pass the plan in args: do not copy the script or paste the plan into it, because a copy misses plugin fixes and makes a resumed run repeat finished work. That run builds, reviews and merges every lane into the local base branch; it never pushes or closes issues.',
+    next: 'First show the user the warnings and help settle them; if one says the repo is not set up, offer to run /engineering-workflow:setup-repo before building. Then show the lanes as one table (lane, issues, files, blocked by, docs-only), the left-out issues with reasons, and whether the run will replan after its first wave. If the user approves, run issue-pipeline again by name with args {plan: <this plan object, with any changes they asked for>}. If the plan is too large to type out reliably, generate a two-line wrapper script from this run\'s output file instead, so nothing is retyped: `return await workflow(\'engineering-workflow:issue-pipeline\', { plan: <the plan> })`. Never copy this script itself, because a copy misses plugin fixes. That run builds, reviews, resolves merge conflicts and merges every lane into the local base branch without needing the user; it never pushes or closes issues.',
   }
 }
 
@@ -159,7 +189,7 @@ async function runLane(lane) {
 0. This worktree may have been created from another commit. Start the lane from the local base: \`git switch -c ${branch} ${base}\` (if ${branch} already exists, switch to it and rebase it on ${base}). Then check that the targeted test command runs at all here, on one small existing test. ${NO_INSTALL}
 1. Read only what the issues need: CLAUDE.md, then the likely files. Search before opening whole files.
 2. ${lane.docs_only ? 'This lane is docs-only: skip tests.' : 'Turn each acceptance criterion into a test. Run them and confirm they fail for the expected reason, not a compile or setup error. Commit: `test: <issue title> (#n)`.'}
-3. Make the smallest change that ${lane.docs_only ? 'does what the issues ask' : 'makes those tests pass. Do not change or delete the tests from step 2; they are the agreed spec. If one is wrong, stop and set status "stopped" with the reason'}. Commit: \`<type>: <issue title> (#n)\`.
+3. Make the smallest change that ${lane.docs_only ? 'does what the issues ask' : 'makes those tests pass. Never change or delete a test from step 2 to make the code pass: they are the agreed spec. If one turns out to be wrong (it contradicts the issue, the spec or behaviour that existed before this lane), correct it in its own commit, \`test: correct <what> (#n)\`, and say in notes what was wrong. Never weaken what a criterion asks; if a criterion itself is wrong, stop and set status "stopped" with the reason'}. Commit: \`<type>: <issue title> (#n)\`.
 4. ${lane.docs_only ? 'Check links and examples you touched.' : 'Run the targeted tests for every module you changed. Do not run the full gate or slow suites: the merge step runs them once for the whole wave.'} ${WAITING}
 
 In your report: status "done" or "stopped", the branch (${branch}), the worktree's absolute path, commit subjects, test commands with pass/fail counts, and in notes anything you couldn't do or did differently from the issues. ${REPORT}
@@ -178,7 +208,7 @@ ${issuesText(lane)}`
     `You review one branch against the GitHub issues it implements. You never edit files: you are the independent second look.
 
 1. Read the issues and \`git diff ${base}...${build.branch}\`. Open other files only where the diff needs context.
-2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for and nothing listed as out of scope was changed; that the definition of done's rules are followed; and that edge cases, error handling and existing callers are covered.
+2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for and nothing listed as out of scope was changed; that the definition of done's rules are followed; that any \`test: correct\` commit is backed by the issue and weakens no criterion; and that edge cases, error handling and existing callers are covered.
 3. Run only targeted tests for what you doubt. The full gate runs later, once per wave. ${NO_INSTALL}
 
 Verdict PASS or FIX. Each finding: file:line and the change needed. No praise, no summary. ${REPORT}
@@ -213,20 +243,128 @@ ${findings}`,
   return { lane: lane.id, status: 'ready', branch: build.branch, worktree: build.worktree, commits: build.commits }
 }
 
+// A lane that passed review but failed to merge (a conflict, or a gate failure) gets a resolver,
+// an independent check of the resolution with up to MAX_FIX_ROUNDS reworks, then lands on the base.
+// Returns null once it has landed, otherwise why not.
+async function resolveLane(lane, o) {
+  const id = lane.id
+  const context = `Repository: ${root}. Base: ${base}. Lane branch: ${o.branch} (it passed review on its own). Why it did not merge: ${o.reason}
+Full gate: ${plan.full_gate}
+
+${issuesText(lane)}`
+  const first = await agent(
+    `Merge one lane that failed to merge. Never push and never move ${base}. ${DENIED}
+
+1. In ${root}: if a resolve-${id} worktree or branch is left from an earlier attempt, remove it (\`git worktree remove --force\`, \`git branch -D resolve-${id}\`).
+2. \`git worktree add "${root}/.claude/worktrees/resolve-${id}" -b resolve-${id} ${base}\`, and work only there (cd there for every command).
+3. \`git merge --no-ff ${o.branch}\`. Resolve every conflict so that the behaviour and tests of both sides survive: read what each side meant (git log, the issues) before choosing. Look also for conflicts git did not report, where both sides changed the same behaviour in different places. If the failure was the gate and not a conflict, fix its cause. Never weaken a test.
+4. Run the full gate until it passes, then commit. ${WAITING} ${NO_INSTALL}
+
+Report the worktree's absolute path, the merge commit, the gate result and, in notes, each conflict and how you resolved it. Status "stopped" if you can't resolve it correctly. ${REPORT}
+
+${context}`,
+    { label: `resolve ${id}`, phase: 'Resolve', model: MODEL, effort: 'high', schema: RESOLVE_SCHEMA },
+  )
+  if (!first || first.status !== 'done') return first ? first.notes : 'the resolver stopped'
+  const worktree = first.worktree
+  let head = first.commit
+  let notes = first.notes
+  let check
+  for (let round = 0; ; round++) {
+    check = await agent(
+      `Review a merge resolution. You never edit files. Worktree: ${worktree} (cd there for every command). Merge commit: ${first.commit}${head !== first.commit ? `, reworked up to ${head}` : ''}.
+Check with \`git show --remerge-diff ${first.commit}\`${head !== first.commit ? ` and \`git diff ${first.commit} ${head}\`` : ''}, and the diffs against both parents, that no behaviour, test or fixture of either side was lost or weakened, that the resolution is correct, and that the definition of done is met. Run the full gate. ${NO_INSTALL} ${WAITING}
+Resolver's notes: ${notes}
+
+Verdict PASS or FIX. Each finding: file:line and the change needed. ${REPORT}
+
+${context}`,
+      { label: `check merge ${id}`, phase: 'Review', model: MODEL, effort: 'high', schema: REVIEW_SCHEMA },
+    )
+    if (!check || check.verdict === 'PASS' || round === MAX_FIX_ROUNDS) break
+    const redo = await agent(
+      `Fix these review findings on the merge resolution in ${worktree} (cd there for every command) as new commits, never amending, then run the full gate. Never push and never move ${base}. ${DENIED} ${WAITING} ${REPORT}
+
+Findings:
+${check.findings.map((f, n) => `${n + 1}. ${f}`).join('\n')}
+
+${context}`,
+      { label: `redo merge ${id} (${round + 1})`, phase: 'Resolve', model: MODEL, effort: 'high', schema: RESOLVE_SCHEMA },
+    )
+    if (!redo || redo.status !== 'done') return redo ? redo.notes : 'the rework stopped'
+    head = redo.commit
+    notes = `${notes}\nRework: ${redo.notes}`
+  }
+  if (!check) return 'the resolution reviewer stopped'
+  if (check.verdict !== 'PASS') return `the resolution still fails review: ${check.findings.join(' | ')}`
+  const land = await agent(
+    `In ${root}: check that ${base} is checked out and \`git status --porcelain --untracked-files=no\` is empty, then run \`git merge --ff-only resolve-${id}\`. Never push and never force. If it succeeds, remove the resolve-${id} worktree and branch, and the lane's worktree ${o.worktree} (\`git worktree remove\`) and branch ${o.branch} (\`git branch -d\`). ${DENIED} Report whether ${base} now contains ${head}. ${REPORT}`,
+    { label: `land ${id}`, phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: LAND_SCHEMA },
+  )
+  if (!land || !land.merged) return land ? land.notes : 'the landing agent stopped'
+  return null
+}
+
 // Lanes run in waves: a lane starts once every lane it is blocked by has merged.
-const byId = Object.fromEntries(plan.lanes.map(l => [l.id, l]))
+let lanes = plan.lanes
+let byId = Object.fromEntries(lanes.map(l => [l.id, l]))
 const results = {}
 const merged = new Set()
-let pending = plan.lanes.map(l => l.id)
+const replanWarnings = []
+let replanned = !plan.replan
 let wave = 0
 
-while (pending.length) {
-  const ready = pending.filter(id => byId[id].blocked_by_lanes.every(b => merged.has(b)))
-  const blocked = pending.filter(id => byId[id].blocked_by_lanes.some(b => b in results && !merged.has(b)))
-  for (const id of blocked) results[id] = { lane: id, status: 'skipped', reason: 'a lane it depends on did not merge' }
-  const runnable = ready.filter(id => !(id in results))
+// In a new repository the planner guessed the files. Once the first lanes have merged, a second
+// look at the real code regroups the lanes that haven't run. Same issues, so no user approval.
+async function replan() {
+  const done = lanes.filter(l => l.id in results)
+  const rest = lanes.filter(l => !(l.id in results))
+  if (!rest.length) return
+  const r = await agent(
+    `Replan the rest of an issue pipeline run. Change nothing: read only. Repository: ${root}. Base: ${base}.
+The plan was made before the code existed, so its files were guesses. The first lanes have now merged into ${base}: look at what they created (\`git log --stat\` on ${base}) and search the code to find the files each remaining issue will really touch.
+
+Finished lanes (blocked_by_lanes may name them; don't reuse their ids): ${done.map(l => `${l.id} (${results[l.id].status}): ${l.issues.map(i => '#' + i.number).join(', ')}`).join('; ')}
+
+Remaining lanes, as planned:
+${rest.map(l => `- ${l.id}, blocked by [${l.blocked_by_lanes.join(', ')}], files ${l.files.join(', ')}\n${l.issues.map(i => `  #${i.number} ${i.title}: ${i.what_to_build}`).join('\n')}`).join('\n')}
+
+Regroup the remaining issues into lanes, each issue exactly once and in blocker-first order inside its lane, by these rules:
+${LANE_RULES}
+Return each lane's id, issue numbers, files, blocked_by_lanes and docs_only, and a warning for anything the plan got wrong. ${REPORT}`,
+    { label: 'replan', phase: 'Plan', model: MODEL, effort: 'high', schema: REPLAN_SCHEMA },
+  )
+  const issueBy = Object.fromEntries(rest.flatMap(l => l.issues).map(i => [i.number, i]))
+  const ids = r ? r.lanes.map(l => l.id) : []
+  const nums = r ? r.lanes.flatMap(l => l.issues) : []
+  const known = new Set([...done.map(l => l.id), ...ids])
+  const valid = r && ids.length && new Set(ids).size === ids.length && ids.every(id => !(id in results))
+    && nums.length === Object.keys(issueBy).length && new Set(nums).size === nums.length && nums.every(n => n in issueBy)
+    && r.lanes.every(l => l.blocked_by_lanes.every(b => known.has(b) && b !== l.id))
+  if (!valid) {
+    log('Replan skipped: its lanes did not cover the remaining issues exactly once, so the original lanes stay.')
+    return
+  }
+  lanes = [...done, ...r.lanes.map(l => ({ id: l.id, issues: l.issues.map(n => issueBy[n]), files: l.files, blocked_by_lanes: l.blocked_by_lanes, docs_only: l.docs_only }))]
+  byId = Object.fromEntries(lanes.map(l => [l.id, l]))
+  replanWarnings.push(...r.warnings)
+  log(`Replanned: ${r.lanes.map(l => `${l.id} [${l.issues.map(n => '#' + n).join(' ')}]`).join(', ')}`)
+}
+
+const pendingIds = () => lanes.map(l => l.id).filter(id => !(id in results))
+
+while (pendingIds().length) {
+  // Skip every lane behind one that did not merge, however far down the chain.
+  for (let grew = true; grew;) {
+    grew = false
+    for (const id of pendingIds()) {
+      const bad = byId[id].blocked_by_lanes.find(b => b in results && !merged.has(b))
+      if (bad) { results[id] = { lane: id, status: 'skipped', reason: `waits for lane ${bad}, which did not merge` }; grew = true }
+    }
+  }
+  const runnable = pendingIds().filter(id => byId[id].blocked_by_lanes.every(b => merged.has(b)))
   if (!runnable.length) {
-    for (const id of pending.filter(id => !(id in results))) results[id] = { lane: id, status: 'skipped', reason: 'blocked by a lane that never became ready (check blocked_by_lanes for a cycle)' }
+    for (const id of pendingIds()) results[id] = { lane: id, status: 'skipped', reason: 'blocked by a lane that never became ready (check blocked_by_lanes for a cycle)' }
     break
   }
   wave++
@@ -251,13 +389,14 @@ while (pending.length) {
 Lanes, in this order:
 ${toMerge.map(o => `- lane ${o.lane}: branch ${o.branch}, worktree ${o.worktree}`).join('\n')}
 
-1. In ${root}: check that ${base} is checked out and \`git status --porcelain\` is empty. If not, stop and report every lane as failed with that reason.
+1. In ${root}: check that ${base} is checked out and \`git status --porcelain --untracked-files=no\` is empty (untracked files such as .claude/worktrees don't matter). If not, stop and report every lane as failed with a reason that starts "precondition:".
 2. Create the integration worktree: \`git worktree add "${root}/.claude/worktrees/${integration}" -b ${integration} ${base}\`.
-3. In it, merge each lane branch in order with \`git merge --no-ff <branch>\`. If one conflicts, run \`git merge --abort\`, mark that lane failed ("merge conflict") and go on.
+3. In it, merge each lane branch in order with \`git merge --no-ff <branch>\`. If one conflicts, run \`git merge --abort\`, mark that lane failed ("merge conflict in <files>") and go on.
 4. Run the full gate once, in the integration worktree: ${plan.full_gate}
    ${WAITING} ${NO_INSTALL}
 5. If the gate passes: in ${root}, \`git merge --ff-only ${integration}\`. Then remove the integration worktree and branch, and for each merged lane its worktree (\`git worktree remove\`) and branch (\`git branch -d\`).
-6. If the gate fails: if the failing tests clearly come from one lane's changes, mark that lane failed with the failing test names, rebuild the integration branch from ${base} without it, and run the gate once more. If that fails too, or the cause isn't clear, merge nothing and mark every remaining lane failed with the failing test names. Leave failed lanes' branches and worktrees in place.
+6. If the gate fails: if the failing tests clearly come from one lane's changes, mark that lane failed with the failing test names, rebuild the integration branch from ${base} without it, and run the gate once more. If that fails too, or the cause isn't clear, merge nothing and mark every remaining lane failed with the failing test names. Leave failed lanes' branches and worktrees in place, and remove the integration worktree and branch.
+If a command is denied by permissions, never rephrase it or route around it: stop, and mark every lane not yet in ${base} failed with a reason that starts "permission denied:" and names the command.
 
 Report the lane ids merged into ${base} (the bare ids, such as "A", not branch names) and, for the rest, why not. ${REPORT}`,
       { label: `integrate wave ${wave}`, phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: MERGE_SCHEMA },
@@ -270,17 +409,30 @@ Report the lane ids merged into ${base} (the bare ids, such as "A", not branch n
       if (m && m.merged.includes(o.lane)) { merged.add(o.lane); o.status = 'merged' }
       else { o.status = 'not merged'; o.reason = failed[o.lane] || (m ? 'the integration agent did not report it' : 'the integration agent stopped') }
     }
+    // One lane at a time, because each resolution lands on the base the next one starts from.
+    // Permission denials and a dirty checkout are the user's to fix, so they are never resolved.
+    for (const o of toMerge) {
+      if (!m || o.status !== 'not merged' || /^(permission denied|precondition)/i.test(o.reason)) continue
+      const why = await resolveLane(byId[o.lane], o)
+      if (why === null) { merged.add(o.lane); o.status = 'merged'; o.resolved = true }
+      else o.reason = `${o.reason}; resolving it failed: ${why}`
+    }
   }
-  pending = pending.filter(id => !(id in results))
+  if (!replanned && merged.size) { replanned = true; await replan() }
 }
 
+const notMerged = lanes.filter(l => !merged.has(l.id))
 return {
   mode: 'run',
   base,
-  lanes: plan.lanes.map(l => ({
+  lanes: lanes.map(l => ({
     ...results[l.id],
     issues: l.issues.map(i => i.number),
     after_push: l.issues.filter(i => i.after_push && i.after_push.length).map(i => ({ issue: i.number, checks: i.after_push })),
   })),
-  next: 'Summarise per lane for the user: issues, status, and the reason for anything not merged. Then ask once before pushing and closing the merged issues; never close or edit a parent issue. When closing an issue that has after_push checks, post them on it as a checklist comment to verify after the push, and open a follow-up issue for any check that then fails.',
+  ...(replanWarnings.length ? { replan_warnings: replanWarnings } : {}),
+  ...(notMerged.length ? {
+    remaining_plan: { ...plan, warnings: [], left_out: [], replan: false, lanes: notMerged.map(l => ({ ...l, blocked_by_lanes: l.blocked_by_lanes.filter(b => !merged.has(b)) })) },
+  } : {}),
+  next: 'Summarise per lane for the user: issues, status, which lanes needed a merge resolved, and the reason for anything not merged; mention replan_warnings if any. If remaining_plan is present, say what the user must fix first (a permission, a toolchain, a decision); once it is fixed, run issue-pipeline again with args {plan: remaining_plan} (through a generated wrapper if it is too large to type): merged lanes are not rebuilt, and stopped lanes continue from their branches. Then ask once before pushing and closing the merged issues; never close or edit a parent issue. When closing an issue that has after_push checks, post them on it as a checklist comment to verify after the push, and open a follow-up issue for any check that then fails.',
 }

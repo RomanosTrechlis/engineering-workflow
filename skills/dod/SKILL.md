@@ -37,6 +37,7 @@ Run each gate command once from the repository root, with a clean working tree o
 
 - Skip anything that deploys, publishes, writes outside the repository or needs credentials. It belongs under After push, or the user decides.
 - If a toolchain is missing, don't install it. Note it and ask the user.
+- A command that downloads code each time it runs, such as `go run <module>@<version>`, `npx <package>`, `uvx` or `pipx run`, makes the gate depend on the network, and Claude Code's permission check can block it in the middle of a pipeline run. Suggest pinning the tool in the repository instead: for Go 1.24 or later, `go get -tool <module>@<version>` and then `go tool <name>` in the gate; for Node, a devDependency run through a package script; for Python, a pinned dev requirement. Change the gate only if the user agrees.
 - A command that fails on a clean base branch must not go into the gate unnoticed, because every pipeline lane would then fail. Show the error and ask whether the check is broken right now, needs an environment fix, or should stay out.
 - Commands over about five minutes go under Slow checks. If there are any, tell the user that workflow agents lose their 5-minute prompt cache during such waits, and that `"subagentPromptCacheTtl": "1h"` in the repo's `.claude/settings.local.json` avoids paying to rebuild it.
 
