@@ -8,7 +8,7 @@
     {
       "name": "engineering-workflow",
       "source": "./",
-      "description": "Run GitHub issues through tests-first implementation and independent review in parallel lanes, and prepare each repository for it: folder trust, ignores, line endings, definition of done and gate permissions."
+      "description": "Run GitHub issues through tests-first implementation and independent review in parallel lanes, prepare each repository for it (folder trust, ignores, line endings, definition of done, gate permissions), and report what each run took."
     }
   ]
 }

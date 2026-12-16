@@ -9,8 +9,9 @@ A Claude Code plugin with workflows and skills for running software work: planni
 | `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch, resolving merge conflicts on the way. |
 | `setup-repo` skill | Gets a repository ready for pipeline runs that don't stop for you: checks the folder is trusted, ignores Claude Code's worktrees, keeps line endings LF, writes the definition of done (through `dod`) and adds narrow permission rules for the gate. |
 | `dod` skill | Walks through a repository, times its test commands, asks what it can't work out, and writes the definition of done that `issue-pipeline` reads. |
+| `run-stats` skill | Reports what pipeline runs took, from their logs: build time, waiting, agent time, tokens and API-equivalent cost, in total, per merged issue, per step, per wave and per lane. |
 
-The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md), [`docs/setup-repo.md`](docs/setup-repo.md) and [`docs/dod.md`](docs/dod.md).
+The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md), [`docs/setup-repo.md`](docs/setup-repo.md), [`docs/dod.md`](docs/dod.md) and [`docs/run-stats.md`](docs/run-stats.md).
 
 ## Install
 
@@ -61,7 +62,7 @@ Plugin workflows are named after the plugin, so the command is `/engineering-wor
 
    A planner reads the issues and returns the lanes, plus any warnings to settle first, such as your local branch being behind its remote. Nothing is changed. Claude shows you the warnings and the plan.
 3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, and from there it needs nothing from you. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch. A lane that conflicts goes to a resolver agent and an independent check instead of being dropped. After every wave that merged something, the run replans the remaining lanes from the real code, so lanes that would collide (the same new files, the same migration number) are chained, bundled or numbered apart. If something only you can fix stops a lane, such as a denied command, the result includes the remaining plan to run again.
-4. **Push.** Claude summarises the run and asks once before pushing. Each issue's commits end with `Closes #n`, so the push to the default branch closes the issues. If you'd rather review a pull request, Claude opens one whose description has a `Closes #n` line for every issue it closes.
+4. **Push.** Claude summarises the run, with what it took from `/engineering-workflow:run-stats` (time, cost, per issue, per wave), and asks once before pushing. Each issue's commits end with `Closes #n`, so the push to the default branch closes the issues. If you'd rather review a pull request, Claude opens one whose description has a `Closes #n` line for every issue it closes.
 
 Run `/workflows` at any time to watch the lanes.
 
@@ -120,7 +121,8 @@ That copy doesn't update with the plugin; copy it again after you pull changes.
   plugin.json           the plugin manifest
 workflows/<name>.js     one script per workflow, run as /engineering-workflow:<name>
 skills/<name>/SKILL.md  one folder per skill, run as /engineering-workflow:<name>
-tests/<name>.test.mjs   control-flow tests for each workflow, with a fake agent()
+skills/<name>/scripts/  scripts a skill runs, such as run-stats.mjs
+tests/<name>.test.mjs   tests for each workflow (with a fake agent()) and each skill script
 docs/<name>.md          the reasoning behind each workflow and skill
 ```
 

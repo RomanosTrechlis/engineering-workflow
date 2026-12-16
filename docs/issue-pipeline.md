@@ -313,6 +313,8 @@ An estimate, not a measurement, for a run like the third one:
 
 ## How to measure a run
 
+The `run-stats` skill does this for issue-pipeline runs (see [`run-stats.md`](run-stats.md)). The method below is what it does, and what to do by hand for any other session.
+
 Claude Code keeps one `.jsonl` file per session under `~/.claude/projects/<project folder>/`, with subagents under `<session id>/subagents/`. Each assistant line carries a `usage` object. One request can span several lines with the same `requestId`, so count each `requestId` once.
 
 Per request, the cost is:

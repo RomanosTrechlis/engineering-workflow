@@ -3,6 +3,7 @@
 ## Gate
 Commands that must pass before merging, in order:
 - `node tests/issue-pipeline.test.mjs workflows/issue-pipeline.js`
+- `node tests/run-stats.test.mjs`
 - `claude plugin validate .`
 
 ## Slow checks
@@ -15,7 +16,7 @@ Checked on CI or in a pull request, not locally:
 
 ## Rules
 - Change a workflow or skill together with its `docs/<name>.md`: the decision, the reason, and what is not verified yet.
-- Give new workflow logic a test in `tests/<name>.test.mjs` that fails on the previous script and passes on the new one.
+- Give new workflow logic, and any script a skill bundles, a test in `tests/<name>.test.mjs`; for a workflow, one that fails on the previous script and passes on the new one.
 - Keep `export const meta` as the first statement of a workflow, with literal values only.
-- For a new workflow or skill, add a row to the README table; for a new workflow, also add its test command to the Gate above.
+- For a new workflow or skill, add a row to the README table; for a new workflow or bundled script, also add its test command to the Gate above.
 - Keep `version` out of `.claude-plugin/plugin.json`, so installs follow commits; the validator's version warning is expected.

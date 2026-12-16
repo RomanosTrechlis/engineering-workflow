@@ -269,7 +269,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
 // 15. Issues close through their commits and merges: builders end the completing commit with
 //     "Closes #n", every lane merge lists its issues, and the result says to push or open one pull
 //     request with a Closes line per issue. Environment failures get one gate rerun; builders drop
-//     their worktree's first branch; the wrapper example carries its meta header.
+//     their worktree's first branch; the wrapper example carries its meta header; the summary uses run-stats.
 {
   const prompts = {}
   const { agent } = fake({
@@ -285,6 +285,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.match(prompts.integrate, /run it once more before treating it as a failure/)
   assert.match(prompts.resolve, /^Closes #65$/m); assert.match(prompts.resolve, /run it once more/)
   assert.match(r.next, /pull request/); assert.match(r.next, /Closes #n/)
+  assert.match(r.next, /run-stats/)
   const planned = await run(fake({ planner: plan([lane('A')]) }).agent, { issues: [65] })
   assert.match(planned.next, /export const meta/)
 }
