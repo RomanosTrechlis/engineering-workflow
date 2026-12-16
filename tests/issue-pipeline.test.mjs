@@ -234,30 +234,59 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.match(prompts.integrate, /git status --porcelain --untracked-files=no/)
 }
 
-// 14. A plan marked replan is replanned once, after the first wave that merges; the new lanes run.
-//     A replan that loses an issue is ignored.
+// 14. The remaining lanes are replanned after every wave that merged something, while more than one
+//     lane is left; the new lanes run. A replan that loses an issue is ignored.
 {
   const replanPrompts = []
   const { agent, calls } = fake({
     build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
     replan: (p) => { replanPrompts.push(p); return { lanes: [{ id: 'N', issues: ['B'.charCodeAt(0), 'C'.charCodeAt(0)], files: ['real.go'], blocked_by_lanes: ['A'], docs_only: false }], warnings: ['B and C share real.go'] } },
   })
-  const r = await run(agent, { plan: { ...plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]), replan: true } })
+  const r = await run(agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]) })
   assert.equal(calls.filter(c => c === 'replan').length, 1)
   assert.ok(calls.indexOf('replan') > calls.indexOf('integrate wave 1') && calls.indexOf('replan') < calls.indexOf('build N'))
   assert.deepEqual(r.lanes.map(l => [l.lane, l.status, l.issues]), [['A', 'merged', [65]], ['N', 'merged', [66, 67]]])
   assert.deepEqual(r.replan_warnings, ['B and C share real.go'])
   assert.match(replanPrompts[0], /#66/)
+  assert.match(replanPrompts[0], /number new numbered files apart/)
   const lossy = fake({
     build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll,
     replan: { lanes: [{ id: 'N', issues: [66], files: [], blocked_by_lanes: ['A'], docs_only: false }], warnings: [] },
   })
-  const r2 = await run(lossy.agent, { plan: { ...plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]), replan: true } })
+  const r2 = await run(lossy.agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]) })
   assert.deepEqual(r2.lanes.map(l => l.lane), ['A', 'B', 'C'])
-  // Without replan, no replan agent.
-  const plain = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
-  await run(plain.agent, { plan: plan([lane('A'), lane('B', ['A'])]) })
-  assert.ok(!plain.calls.includes('replan'))
+  // A chain of waves: a replan after each wave that leaves two or more lanes, none after the rest.
+  const chain = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
+  await run(chain.agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['B']), lane('D', ['B']), lane('E', ['C'])]) })
+  assert.deepEqual(chain.calls.filter(c => c === 'replan' || c.startsWith('integrate')),
+    ['integrate wave 1', 'replan', 'integrate wave 2', 'replan', 'integrate wave 3', 'integrate wave 4'])
+  // A wave that merges nothing changes no code, so no replan.
+  const none = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: { merged: [], failed: [{ lane: 'A', reason: 'permission denied: gate' }] } })
+  await run(none.agent, { plan: plan([lane('A'), lane('B'), lane('C', ['A']), lane('D', ['A'])]) })
+  assert.ok(!none.calls.includes('replan'))
+}
+
+// 15. Issues close through their commits and merges: builders end the completing commit with
+//     "Closes #n", every lane merge lists its issues, and the result says to push or open one pull
+//     request with a Closes line per issue. Environment failures get one gate rerun; builders drop
+//     their worktree's first branch; the wrapper example carries its meta header.
+{
+  const prompts = {}
+  const { agent } = fake({
+    build: (p) => { prompts.build = p; return built('A') },
+    review: (p) => { prompts.review = p; return { verdict: 'PASS', findings: [] } },
+    integrate: (p) => { prompts.integrate = p; return { merged: [], failed: [{ lane: 'A', reason: 'merge conflict in x.go' }] } },
+    resolve: (p) => { prompts.resolve = p; return { status: 'stopped', worktree: '', commit: '', tests: '', notes: 'no' } },
+  })
+  const r = await run(agent, { plan: plan([lane('A')]) })
+  assert.match(prompts.build, /Closes #n/); assert.match(prompts.build, /git branch -d @\{-1\}/)
+  assert.match(prompts.review, /Closes #n/)
+  assert.match(prompts.integrate, /lane A: .*issues #65/); assert.match(prompts.integrate, /Closes #n/)
+  assert.match(prompts.integrate, /run it once more before treating it as a failure/)
+  assert.match(prompts.resolve, /^Closes #65$/m); assert.match(prompts.resolve, /run it once more/)
+  assert.match(r.next, /pull request/); assert.match(r.next, /Closes #n/)
+  const planned = await run(fake({ planner: plan([lane('A')]) }).agent, { issues: [65] })
+  assert.match(planned.next, /export const meta/)
 }
 
 console.log('all workflow control-flow tests passed')

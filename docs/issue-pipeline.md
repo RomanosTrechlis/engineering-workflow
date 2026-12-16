@@ -107,6 +107,32 @@ What it said:
 
 The decisions below marked *(after the third run)* come from these findings.
 
+## What the fourth real run showed
+
+Two milestones of a new Go and Postgres project on Windows, built with the *(after the third run)* version and a repository prepared by `setup-repo`.
+
+| | Milestone 1 | Milestone 2 |
+|---|---|---|
+| Issues merged | 36 of 37 | 39 of 39 |
+| Build runs | 1 | 2 |
+| Build time | 1h35m | 2h57m |
+| Cost, with planning and the orchestrating session | $27.88 | $38.67 |
+| Per issue | $0.77 | $0.99 |
+
+What it said:
+
+1. **No agent waited for the user.** Every agent started as soon as it was queued, against about 10 hours of waiting in the third run.
+2. **Resolving merges in the run works.** 21 lanes went to a resolver and 20 landed; the last one landed in the next run.
+3. **Builders corrected their own wrong tests** 8 times instead of stopping. The only lane that stopped needed a tool that doesn't exist yet.
+4. **The replan after the first wave helped**, and its warnings predicted what went wrong next:
+   - Lanes running side by side each added the next migration number: four lanes added `0012`, and later two added `0016`. The gate failed, the merge step couldn't tell which lane to drop, so it merged none, and seven lanes went through the resolver one at a time.
+   - Three lanes ran beside the lane that was creating the files they edited, and all three conflicted.
+5. **A flaky gate costs a whole run.** The Postgres tests sometimes failed to start their Docker containers when too many test packages ran at once, and passed on a rerun or with fewer packages at a time. One resolver stopped on it, which skipped the eight lanes behind it and took a second run; in that run, four lanes went to a resolver only to rerun the gate.
+6. **Closing issues was a manual step:** the orchestrating session closed 75 issues one by one with `gh` after the push.
+7. **Small leftovers:** builders left behind the branch their worktree was created on (23 after one run), and the first wrapper script failed to start without its `meta` header.
+
+The decisions below marked *(after the fourth run)* come from these findings.
+
 ## Decisions
 
 ### A workflow, so the plan lives in code
@@ -148,9 +174,25 @@ Two failures are left for the user: a permission denial, which only the user can
 
 The tests-first rule said a builder must never change the tests it wrote first, so that it can't weaken them to make its code pass. In the third run, four builders stopped over tests that were plainly wrong, such as tests misquoting messages that existed before the lane, and each stop cost another run. A builder may now correct such a test in its own `test: correct …` commit and say what was wrong. It still must not weaken a criterion, and the reviewer checks every such commit against the issue.
 
-### Replanning a new repository *(after the third run)*
+### Replanning before every wave *(after the fourth run)*
 
-In an almost empty repository the planner can only guess which files each lane will touch. The planner now sets `replan` for such a repository. After the first wave that merges, a replan agent looks at the code that wave created and regroups the lanes that haven't run: same issues, but new files, order and grouping. Because the issues don't change, it needs no approval. The script checks the result, which must cover every remaining issue exactly once with valid lane ids; otherwise the original lanes stay. It replans only once, because the first lanes set the structure, and each replan costs about as much as the plan run.
+The plan guesses which files each lane will touch, and the guesses go stale as lanes merge. After every wave that merged something, while more than one lane is left, a replan agent looks at the code merged so far and regroups the lanes that haven't run: same issues, new files, order and grouping. It chains or bundles lanes that would edit the same new code, and gives lanes that run side by side their own numbers for numbered files such as migrations; builders use exactly those file names. Because the issues don't change, it needs no approval. The script checks the result, which must cover every remaining issue exactly once with valid lane ids; otherwise the lanes stay as they were.
+
+A replan costs about $0.45 and 2 minutes, so about $3 for a seven-wave run. In the fourth run, the collisions that replans before each wave would have caught cost about $6 in resolutions and much of a second run. *(After the third run, the run replanned only once, after its first wave, and only for a new repository.)*
+
+### Issues close through `Closes #n` *(after the fourth run)*
+
+Each builder ends the commit that completes an issue with a `Closes #n` line, and every lane's merge commit, the pipeline's equivalent of merging a pull request, ends with one such line per issue. GitHub and GitLab close an issue when a commit with that line reaches the default branch, so pushing closes the merged issues with no agent closing them one by one. When the user wants a pull request instead, its description gets a `Closes #n` line for every issue, one line each, because each keyword closes only the issue it names.
+
+Closing issues after each wave was the alternative. It was dropped because nothing has been pushed at that point: the issues would be closed while the code exists only on one machine, and stay closed if the push never happens.
+
+### A second gate run for environment failures *(after the fourth run)*
+
+When the gate fails because a container, database, service or the network didn't start, rather than on a test assertion, the merge step, the resolver and its check run the gate once more before blaming any lane. A flaky environment otherwise costs a resolution per lane, or a whole run when a resolver gives up.
+
+### Builders delete their worktree's first branch *(after the fourth run)*
+
+Claude Code creates each builder's worktree on a branch of its own, which the builder leaves for `lane-<id>`. The builder now deletes that branch with `git branch -d @{-1}`, so runs stop leaving dozens of them behind.
 
 ### Restarting with the remaining plan *(after the third run)*
 
@@ -259,20 +301,15 @@ An estimate, not a measurement, for a run like the first one:
 
 An estimate, not a measurement, for a run like the third one:
 
-- **One build run instead of six.** With the repository trusted once, its first agents shouldn't wait at a trust prompt at all.
+- **One build run instead of six.** With the repository trusted once, its first agents shouldn't wait at a trust prompt at all. *(The fourth run confirmed it: no agent waited.)*
 - **About $2 less** in rebuilt lanes that had stopped, and no hand-built plans in the orchestrating session.
 - **More lanes side by side, and more resolutions.** A shorter chain runs more lanes in parallel; each conflict that causes costs about $1 to resolve.
 
 ## Not verified yet
 
-- A real run of this version. The third real run used the version before the *(after the third run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
-- That trusting the repository once stops the waits at the start of each run. That they were trust prompts comes from the user; that one answer covers the worktrees comes from how Claude Code saves trust, and hasn't been tested.
-- The resolution steps as written into the workflow. An ad hoc version ran five times in the third run; this one hasn't run.
-- Whether the replan agent, the looser lane ordering and builders' test corrections behave as intended: those are agents' judgment, which the control-flow tests can't check.
-- Whether the planner reliably finds and uses triage briefs and the definition-of-done file: that is the planner's judgment, which the control-flow tests can't check.
-- Whether the Haiku integration agent works out correctly which lane broke a failing gate. It has run on Haiku and merged cleanly, but no gate has failed yet.
-- That the plugin workflow registers as `/engineering-workflow:issue-pipeline` in every Claude Code surface, including the desktop app.
-- Reading GitHub's native issue dependencies (`/issues/{n}/dependencies/blocked_by`) on a real repository.
+- A real run of this version. The fourth real run used the version before the *(after the fourth run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- Whether replans before every wave really number migrations apart and keep lanes that share new files out of the same wave: that is the replan agent's judgment, which the control-flow tests can't check.
+- That GitHub closes every issue on the push. It needs the `Closes #n` lines to reach the default branch; with another base branch, the issues close only when it reaches the default branch.
 
 ## How to measure a run
 

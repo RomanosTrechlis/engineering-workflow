@@ -60,8 +60,8 @@ Plugin workflows are named after the plugin, so the command is `/engineering-wor
    ```
 
    A planner reads the issues and returns the lanes, plus any warnings to settle first, such as your local branch being behind its remote. Nothing is changed. Claude shows you the warnings and the plan.
-3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, and from there it needs nothing from you. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch. A lane that conflicts goes to a resolver agent and an independent check instead of being dropped. In a new repository, where the planner could only guess the files, the run replans the remaining lanes once, after the first wave has created the structure. If something only you can fix stops a lane, such as a denied command, the result includes the remaining plan to run again.
-4. **Push.** Claude summarises the run and asks once before pushing and closing the issues.
+3. **Build.** Approve the plan, or ask for changes to it. Claude runs the workflow again with the plan, and from there it needs nothing from you. Builders and reviewers run only the tests for what they change; the full test gate runs once per wave of lanes, before they merge into your local branch. A lane that conflicts goes to a resolver agent and an independent check instead of being dropped. After every wave that merged something, the run replans the remaining lanes from the real code, so lanes that would collide (the same new files, the same migration number) are chained, bundled or numbered apart. If something only you can fix stops a lane, such as a denied command, the result includes the remaining plan to run again.
+4. **Push.** Claude summarises the run and asks once before pushing. Each issue's commits end with `Closes #n`, so the push to the default branch closes the issues. If you'd rather review a pull request, Claude opens one whose description has a `Closes #n` line for every issue it closes.
 
 Run `/workflows` at any time to watch the lanes.
 
