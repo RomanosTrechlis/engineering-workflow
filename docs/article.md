@@ -1,0 +1,137 @@
+# From GitHub issues to merged code with parallel agents
+
+This repository turns a batch of GitHub issues into tested, reviewed code merged on a local branch, with one human decision in the middle: approving the plan. Claude Code agents write the tests and the code, other agents review them, and a cheap agent merges each group of finished work after running the project's full test gate. This article explains how the process works, why each part is the way it is, and what it costs, measured from real runs.
+
+## Where it started
+
+The first version was a set of habits, not a tool. Issues were split as small as possible. For each issue, one Claude Code session wrote the tests, a second implemented the change and a third reviewed it. An orchestrator session relayed problems between them, revived sessions that stalled, archived the finished ones and merged the work.
+
+One round of four issues on a Go command-line tool cost $20.30 at API list prices and took 3 hours 41 minutes. Two hours 52 minutes of that was waiting for the user. The orchestrator was driven over Remote Control, where it can only start a new session in a turn that began with a user message, so every handoff from tests to implementation to review stopped until someone typed "go". The changes themselves were tiny: the implementations came to a few lines each, and each still went through three sessions and three handoffs. The orchestrator cost as much as all eleven worker sessions together, because it was also the design conversation and re-read up to 360k tokens of it on every step.
+
+The model was not the problem. The handoffs and the waiting were.
+
+## The process now
+
+It runs in six steps. The first three happen once per repository or once per batch; the last three are one command and one approval.
+
+### 1. Prepare the repository once
+
+The `setup-repo` skill gets a repository ready for runs that nobody watches:
+
+- It checks that Claude Code trusts the repository's folder. A repository inside an already trusted folder still needs its own answer, and until it has one, agents working in it can stop at a trust prompt in every run.
+- It adds `.claude/worktrees/` to `.gitignore`, because the pipeline builds in git worktrees inside the repository.
+- On Windows, it adds a `.gitattributes` that keeps line endings LF, so formatters such as gofmt don't fail in fresh worktrees.
+- It writes a definition of done, through the `dod` skill, if there is none.
+- It proposes narrow permission rules for the gate's commands, so the permission check doesn't block one halfway through a run.
+
+### 2. Write small issues
+
+Issues come from a design discussion, broken into small tickets with acceptance criteria and their blocking links (Matt Pocock's `to-tickets` skill does this), then triaged into an agent brief per issue (his `triage` skill). The pipeline treats the newest "Agent Brief" comment as the contract for an issue. Issues without acceptance criteria are left out of a run, with the reason.
+
+### 3. Say what "done" means
+
+The `dod` skill writes one file per repository with four parts: the gate (the commands that must pass before anything merges), slow checks, checks that can only happen after a push, and rules for every change. It runs and times each gate command on a clean checkout before writing it down, and asks the user what it can't work out. The planner reads this file, and every builder and reviewer gets its rules.
+
+### 4. Plan
+
+`/engineering-workflow:issue-pipeline` with a list of issues, a label or a milestone starts a plan run. One agent reads the issues, looks at the code and groups the issues into lanes: a lane is one or more issues that a single builder handles, in order. Lanes that depend on each other wait for each other; the rest run side by side, in waves. The plan comes back with warnings, such as a missing toolchain or a local branch behind its remote, and the user approves it or asks for changes. That approval is the one human step.
+
+### 5. Build
+
+A second run takes the approved plan and needs nothing more from the user:
+
+1. A preflight agent checks that the checkout has no uncommitted changes to tracked files and that the full gate passes on the base. If either fails, nothing is built.
+2. Each lane gets a builder in its own git worktree. The builder turns every acceptance criterion into a test, checks that the test fails for the right reason, makes the smallest change that passes it, and runs only the tests for what it touched.
+3. A separate reviewer reads the diff against the issue. It never edits files. It checks every criterion, reports each as met or not with its evidence, and either passes the lane or lists findings. A fix agent addresses findings, a recheck confirms them, and after two rounds a lane that still fails stops.
+4. When every lane of a wave is done, a merge agent on Haiku merges the lanes into an integration branch, runs the full gate once and fast-forwards the base.
+5. A lane that conflicts goes to a resolver agent. A second agent checks the resolution against both sides, and a third merges it. Conflicts where both sides only added lines, as in a list of packages, the merge agent resolves itself.
+6. Before a wave that runs two or more lanes side by side, a replan agent looks at the code merged so far and regroups the lanes that haven't run, so that lanes about to edit the same new files don't run together and new migrations get different numbers.
+7. At the end, a cleanup agent removes the worktrees and branches the run no longer needs.
+
+### 6. Push and close
+
+The run never pushes. Claude summarises it, with measured time and cost from the `run-stats` skill, and asks once before pushing. Every commit that completes an issue ends with `Closes #n`, so the push to the default branch closes the issues. After the push, Claude ticks the acceptance criteria the reviews confirmed in each issue's own checklist, and posts the after-push checks, such as "passes on CI", as a checklist comment to verify later.
+
+## Why it works this way
+
+### A script runs the process, not a conversation
+
+The pipeline is a Claude Code dynamic workflow: a JavaScript file that starts agents and decides what happens next from their structured results. An orchestrating conversation had to read every result and decide by itself, re-reading its whole history each time. A script costs nothing per decision, never forgets a step, and can be tested. Its control flow is checked with a fake agent in `tests/issue-pipeline.test.mjs`, and every new rule gets a test that fails on the old script.
+
+The price is that a workflow can't ask anything once it has started. Anything that needs the user goes before the run (the plan) or after it (the push).
+
+### Lanes instead of one agent per issue
+
+Every agent starts at about 77k tokens of Claude Code's own context before it reads a single file. With three sessions per issue, that fixed cost added up fast. A lane bundles issues that change the same code, or small related ones, so one builder and one reviewer handle them together. Small docs-only issues are bundled up to four per lane, after a run where the planner gave eight docs pages a lane each and they took 26 agents.
+
+### Tests and code from one builder, review from another
+
+Writing the tests and the code in one agent saves a handoff and keeps the reason for each test in the same context as the code. The independence goes to review instead: the reviewer is a separate agent that only reads. A builder may correct a test of its own that turns out to be wrong, in its own `test: correct` commit, and the reviewer checks that it weakens no criterion. Before that rule, four builders in one run stopped over tests they had plainly got wrong, and each stop cost a new run.
+
+### Targeted tests in lanes, the full gate once per wave
+
+Builders and reviewers run only the tests for what they changed. The full gate runs once per wave, on the merged result, so it also catches lanes that break each other. On an Android project whose gate takes 10 to 30 minutes, running it once per lane had taken 117 of a run's 227 minutes. The merge agent mostly waits on tests, so it runs on Haiku, the cheapest model.
+
+### Conflicts are resolved inside the run
+
+At first, a lane that failed to merge was dropped, and every lane behind it was skipped. In one run a single conflict skipped 16 lanes. Now a resolver merges the lane onto the current base, a separate agent checks the resolution with `git show --remerge-diff`, and only then does it land. In the runs since, 20 of 21 resolutions landed, and in an earlier run one of the checks caught a real bug in a resolution. Only failures the user has to fix, such as a denied command or an uncommitted change, are left alone.
+
+### Replanning as the code takes shape
+
+The plan has to guess which files each lane will touch, and in a new repository those guesses are poor. In one batch, four lanes running side by side each added the next database migration, all numbered 0012, and the gate failed on all of them. Replanning before each wave of parallel lanes fixed that: the replan agent sees the real code and gives each lane its own numbers. Since then no migrations have collided. Each replan costs about 50 cents, so it is skipped before a wave of a single lane, where nothing can collide.
+
+### Check first, retry once, clean up
+
+Each of these came from a run that went wrong. A batch on a .NET and Go service built for two and a half hours before finding out that the checkout had an uncommitted change and the gate needed an SDK that wasn't installed; the preflight check now finds both in minutes. A builder died when its sign-in expired in the middle of a run, and six lanes behind it were skipped; an agent that ends without a result now gets one more try. Worktrees and branches from earlier runs had to be deleted by hand; the cleanup agent now removes them.
+
+### One definition of done per repository
+
+Without it, the planner guessed the gate from the README and CI files, and each repository's rules (commit prefixes, which docs to update, what never to weaken) lived only in a person's head. Written down once, they reach every builder and reviewer, and the plan says plainly when a repository has none.
+
+### Measured after, not estimated before
+
+An estimate of time and cost at planning time was considered and dropped. Across real runs, the cost per issue ranged from $0.66 to $1.77 and the time per wave from about 12 to 35 minutes, so an honest estimate is a range of about two to one, too wide to decide anything with. The `run-stats` skill reports the measured numbers after each run instead, per issue, per wave and per lane.
+
+## What it costs
+
+These figures come from the Claude Code session logs, priced at API list prices for the tokens used. On a subscription they are not a bill, but they show where the usage goes.
+
+| Run | Project | Issues merged | Time | Cost | Per issue |
+|---|---|---|---|---|---|
+| The old process | Go command-line tool | 4 | 3h41m, 2h52m of it waiting | $20.30 | $5.08 |
+| First workflow run | Android app | 7 | 7h43m | $32.54 | $4.65 |
+| Second | Go command-line tool | 16 | about 1h | $16.33 | $1.02 |
+| Third | New Go tool, almost empty repository | 33 | 14h15m, about 10h of it waiting | $51.91 | $1.57 |
+| Fourth, milestone 1 | Go and Postgres service | 36 | 1h35m | $23.61 | $0.66 |
+| Fourth, milestone 2 | Same | 39 | 2h57m | $33.69 | $0.86 |
+| Milestones 3 to 6 | Same | 54 | 7h03m | $82.26 | $1.52 |
+
+The first four rows include the orchestrating session; the rest count the planning and build agents only. The early runs priced the Haiku merge agents about ten times too high, which changes their totals by a dollar or two.
+
+In a typical batch, the builders take 40% to 55% of the cost, reviews with their fix rounds about a third, and conflict resolution and replanning most of the rest. The merge agents cost cents. Every fix in the "why" section above shows up somewhere in this table: the third run's ten hours of waiting were trust prompts, and the first workflow run spent 38% of its main run rebuilding prompt caches that expired while agents waited on slow tests.
+
+## The good
+
+- It is fast once it starts. One batch of 36 issues merged in 95 minutes of build time with no input from the user once it started, and the same project took 129 issues through in five batches over two days.
+- It costs a fraction of the old process: from about $5 per issue to between $0.66 and $1.77.
+- Every change is tests first and reviewed by a separate agent, and the reviews keep finding real bugs: a login page that still said "You are logged in" after logging out, an approval escalation that could get stuck forever, a diff mode that counted renamed files wrongly. Between 30% and 44% of first reviews asked for fixes.
+- The user's part is small and predictable: prepare the repository once, approve a plan, approve a push.
+- The process is written down as code, tested, and measured. A decision can be traced to the run that caused it, and its effect checked in the next run's numbers.
+- Issues close themselves from their commits, with their acceptance criteria ticked and their after-push checks listed.
+
+## The bad
+
+- It needs work up front. Without small issues that have acceptance criteria, and without a definition of done, the planner has little to go on. Issues without criteria are left out.
+- Parallel lanes conflict. Resolving a conflict costs about $1, and in one batch, before replanning, 15 of 21 lanes needed one.
+- The environment is fragile. Missing SDKs, Docker failing to start containers under load, expired sign-ins and trust prompts have all stopped runs. The preflight check and the retry catch some of these, but they can't fix the machine.
+- Cost per issue grows with the size of the issues. On the same project it went from $0.66 to $1.77 as the milestones moved from its first packages to API and restructuring work, with more second fix rounds.
+- An agent reviews an agent. The reviewer is the same model as the builder, so a blind spot they share passes review. Tests and the gate are the only other line of defence.
+- Merges happen locally, so there is no pull request per issue and no per-issue review thread on GitHub. The history is in the commits, the merge messages and the issue comments.
+- Large plans are awkward to hand over. A 49 KB plan can't reasonably be retyped as an argument, so it goes through a small generated wrapper script.
+- It depends on Claude Code features that are still changing: dynamic workflows, worktree isolation, prompt-cache settings, even the log format. The logs changed between two days' runs, and `run-stats`, tested on the older ones, miscounted agent time on the newer ones until it was fixed.
+- Windows adds its own friction: line endings, file locks that stop a worktree from being removed, and gates written for a POSIX shell.
+- On a subscription, the cost shows up as usage limits rather than money, and a long batch can use a lot of them.
+
+## What isn't proven yet
+
+The latest changes (the preflight check, the retry, the merge agent resolving add-only conflicts, replanning only before parallel waves, the cleanup and the ticked criteria) are tested only with a fake agent. Whether a cheap model tells an add-only conflict from a real one reliably, and whether a retried agent gets through after an expired sign-in, will only show in the next real runs. The design notes for each part, with every measured run, are in [`issue-pipeline.md`](issue-pipeline.md), [`setup-repo.md`](setup-repo.md), [`dod.md`](dod.md) and [`run-stats.md`](run-stats.md).

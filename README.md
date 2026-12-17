@@ -2,6 +2,8 @@
 
 A Claude Code plugin with workflows and skills for running software work: planning it, building it in parallel and reviewing it.
 
+For how the whole process works, why it is built this way, what it costs and where it falls short, read [the article](docs/article.md).
+
 ## What's inside
 
 | | What it does |
