@@ -151,17 +151,31 @@ These figures come from the Claude Code session logs, priced at API list prices 
 |---|---|---|---|---|---|
 | The old process | Go command-line tool | 4 | 3h41m, 2h52m of it waiting | $20.30 | $5.08 |
 | First workflow run | Android app | 7 | 7h43m | $32.54 | $4.65 |
-| Second | Go command-line tool | 16 | about 1h | $16.33 | $1.02 |
-| Third | New Go tool, almost empty repository | 33 | 14h15m, about 10h of it waiting | $51.91 | $1.57 |
+| Second | Go command-line tool | 16 | about 1h | $15.85 | $0.99 |
+| Third | New Go tool, almost empty repository | 33 | 14h15m, about 10h of it waiting | $49.51 | $1.50 |
 | Fourth, milestone 1 | Go and Postgres service | 36 | 1h35m | $23.61 | $0.66 |
 | Fourth, milestone 2 | Same | 39 | 2h57m | $33.69 | $0.86 |
 | Milestones 3 to 6 | Same | 54 | 7h03m | $82.26 | $1.52 |
 
-The first four rows include the orchestrating session; the rest count the planning and build agents only. The early runs priced the Haiku merge agents about ten times too high, which changes their totals by a dollar or two.
+The first four rows include the orchestrating session's share; the rest count the planning and build agents only. The workflow agents were recounted with the `run-stats` script at December 2026 prices. The design notes have the second run at $16.33 and the third at $51.91: they priced the Haiku merge agents ten times too high, and counted a slightly different slice of the third run's orchestrating session.
 
 In a typical batch, the builders take 40% to 55% of the cost, reviews with their fix rounds about a third, and conflict resolution and replanning most of the rest. The merge agents cost cents. Every fix in the "why" section above shows up somewhere in this table: the third run's ten hours of waiting were trust prompts, and the first workflow run spent 38% of its main run rebuilding prompt caches that expired while agents waited on slow tests.
 
-Split by model, the five Go and Postgres batches look like this:
+The same runs by model, in tokens and cost:
+
+| Run | Opus 5.5 | Sonnet 5.5 | Haiku 5.5 |
+|---|---|---|---|
+| The old process | about 16M, $10.04 | about 25M, $10.25 | none |
+| First workflow run | none | 75.6M, $32.54 | none |
+| Second | none | 40.7M, $15.80 | 1.8M, $0.05 |
+| Third | 2.8M, $0.70 | 120.3M, $48.51 | 9.0M, $0.30 |
+| Fourth, milestone 1 | none | 76.4M, $23.46 | 5.3M, $0.15 |
+| Fourth, milestone 2 | none | 96.3M, $33.36 | 10.3M, $0.33 |
+| Milestones 3 to 6 | none | 203.8M, $81.80 | 15.9M, $0.46 |
+
+Opus only shows up where the design session did the orchestrating: half the old process, and $0.70 for launching the third run's plan from the design session. Once orchestration became a script, almost everything ran on Sonnet. Haiku took the merges, for under half a dollar even across the 54 issues of milestones 3 to 6. The first workflow run used Sonnet for every agent, its merges included.
+
+The five Go and Postgres batches, split by kind of token:
 
 | Model | Agents | Tokens | Cache writes | Cache reads | Output | Cost |
 |---|---|---|---|---|---|---|
