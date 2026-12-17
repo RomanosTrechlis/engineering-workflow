@@ -51,6 +51,8 @@ near(S.cost.cacheWrite, 0.9); near(S.cost.cacheRead, 0.1); near(S.cost.output, 1
 assert.match(r.text, /\| sonnet-5-5 \| 3 \| 1k \| 300k \| 1\.0M \| 100k \| 1\.4M \|/)
 assert.match(r.text, /\| sonnet-5-5 \| \$0\.00 \| \$0\.90 \| \$0\.10 \| \$1\.00 \| \$2\.00 \| 100% \|/)
 assert.deepEqual(parseLabel('redo merge C (2)'), { step: 'redo merge', lane: 'C' })
+assert.deepEqual(parseLabel('resolve wave 2'), { step: 'resolve' }); assert.deepEqual(parseLabel('check merge wave 2'), { step: 'check merge' })
+assert.deepEqual(parseLabel('redo merge wave 2 (1)'), { step: 'redo merge' }); assert.deepEqual(parseLabel('land wave 2'), { step: 'land' })
 assert.deepEqual(parseLabel('integrate wave 3'), { step: 'integrate' })
 assert.equal(price(haiku, 150000)[0], 0.5); assert.equal(price('claude-sonnet-5-5', 150000)[0], 2)
 

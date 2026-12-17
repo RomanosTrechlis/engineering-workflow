@@ -23,6 +23,7 @@ The numbers come from adding up usage fields, which a script does exactly and an
 - **Waves by time.** The waves of one run follow each other, so an agent belongs to the latest wave of its run that started before it. That puts a wave's merge, resolutions and replan in the wave they follow.
 - **Lanes across runs.** When a batch takes more than one build run, a lane's costs are added up across runs, and its status is the last run's.
 - **Lanes per batch.** Each plan run starts a new batch. When a report covers more than one batch, lanes are keyed `<batch>/<lane>`, because every batch names its lanes A, B, C again.
+- **Steps for a whole wave.** The merge step, and since 17 December the resolution of a wave's failed lanes (`resolve wave 2`, `check merge wave 2`, `land wave 2`), count per step and per wave but belong to no lane.
 - **Waiting.** The time an agent spent queued before it started, when more than a minute, from the run's own record.
 
 ### What it leaves out

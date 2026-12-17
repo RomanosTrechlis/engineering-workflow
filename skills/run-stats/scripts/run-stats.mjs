@@ -65,7 +65,8 @@ export function parseLabel(label = '') {
   for (const [prefix, step = prefix] of STEPS) {
     if (label !== prefix && !label.startsWith(prefix + ' ')) continue
     const id = label.slice(prefix.length).trim().split(' ')[0] || null
-    return step === 'integrate' ? { step } : { step, lane: id }
+    // integrate wave 2, resolve wave 2: a step for the whole wave, not one lane
+    return step === 'integrate' || id === 'wave' ? { step } : { step, lane: id }
   }
   return { step: 'other' }
 }

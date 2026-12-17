@@ -168,41 +168,48 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.match((await run(none.agent, { plan: older })).error, /older version/); assert.equal(none.calls.length, 0)
 }
 
-// 11. A lane that fails to merge is resolved, checked and landed; its dependents then run.
-//     A rework round happens when the check asks for one. Permission denials are left alone.
+// 11. Lanes that fail to merge go to one resolver together, one check and one landing; their
+//     dependents then run. A rework round happens when the check asks for one, and the check does not
+//     rerun the full gate. Permission denials are left alone. A lane the resolver can't merge keeps its reason.
 {
   let checks = 0
-  const prompts = []
+  const prompts = {}
   const { agent, calls } = fake({
     build: (p, o) => built(o.label.split(' ')[1]),
     review: { verdict: 'PASS', findings: [] },
     integrate: (p, o) => o.label === 'integrate wave 1'
-      ? { merged: ['A'], failed: [{ lane: 'C', reason: 'merge conflict in cmd/main.go' }, { lane: 'D', reason: 'permission denied: go run x@v1' }] }
+      ? { merged: ['A'], failed: [{ lane: 'C', reason: 'merge conflict in cmd/main.go' }, { lane: 'D', reason: 'permission denied: go run x@v1' }, { lane: 'E', reason: 'gate failed: word check' }, { lane: 'H', reason: 'merge conflict in docs/x.md' }] }
       : mergeAll(p),
-    resolve: (p) => { prompts.push(p); return { status: 'done', worktree: '/repo/.claude/worktrees/resolve-C', commit: 'm1', tests: 'ok', notes: 'kept both' } },
-    check: () => (++checks === 1 ? { verdict: 'FIX', findings: ['x.go:3 lost a case'] } : { verdict: 'PASS', findings: [] }),
-    redo: { status: 'done', worktree: '/repo/.claude/worktrees/resolve-C', commit: 'm2', tests: 'ok', notes: 'restored' },
-    land: (p, o) => { assert.equal(o.model, 'haiku'); assert.match(p, /m2/); return { merged: true, notes: '' } },
+    resolve: (p) => { prompts.resolve = p; return { status: 'done', worktree: '/repo/.claude/worktrees/resolve-wave-1', commit: 'm1', merged: ['C', 'lane-E'], stopped: [{ lane: 'H', reason: 'both sides rewrote the intro' }], tests: 'gate passed', notes: 'kept both' } },
+    check: (p) => { prompts.check = p; return ++checks === 1 ? { verdict: 'FIX', findings: ['x.go:3 lost a case'] } : { verdict: 'PASS', findings: [] } },
+    redo: { status: 'done', worktree: '/repo/.claude/worktrees/resolve-wave-1', commit: 'm2', tests: 'gate passed again', notes: 'restored' },
+    land: (p, o) => { prompts.land = p; assert.equal(o.model, 'haiku'); return { merged: true, notes: '' } },
   })
-  const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('D'), lane('E', ['C']), lane('F', ['D'])]) })
+  const r = await run(agent, { plan: plan([lane('A'), lane('C'), lane('D'), lane('E'), lane('H'), lane('G', ['C']), lane('F', ['D'])]) })
   const by = Object.fromEntries(r.lanes.map(l => [l.lane, l]))
   assert.equal(by.C.status, 'merged'); assert.equal(by.C.resolved, true)
-  assert.equal(by.E.status, 'merged', 'E runs once C is resolved')
-  assert.equal(by.D.status, 'not merged'); assert.ok(!calls.includes('resolve D'), 'permission denials are never resolved')
+  assert.equal(by.E.status, 'merged'); assert.equal(by.E.resolved, true)
+  assert.equal(by.H.status, 'not merged'); assert.match(by.H.reason, /^merge conflict in docs\/x\.md; resolving it failed: both sides rewrote the intro$/)
+  assert.equal(by.G.status, 'merged', 'G runs once C is resolved')
+  assert.equal(by.D.status, 'not merged'); assert.doesNotMatch(prompts.resolve, /lane D:/, 'permission denials are never resolved')
   assert.equal(by.F.status, 'skipped')
-  assert.deepEqual(calls.filter(c => /^(resolve|check|redo|land) C/.test(c) || /^(check|redo) merge C/.test(c)), ['resolve C', 'check merge C', 'redo merge C (1)', 'check merge C', 'land C'])
-  assert.match(prompts[0], /merge conflict in cmd\/main\.go/)
-  // A resolution that never passes its check does not land.
+  assert.deepEqual(calls.filter(c => /^(resolve|check merge|redo merge|land) /.test(c)), ['resolve wave 1', 'check merge wave 1', 'redo merge wave 1 (1)', 'check merge wave 1', 'land wave 1'])
+  assert.match(prompts.resolve, /lane C: .*merge conflict in cmd\/main\.go/); assert.match(prompts.resolve, /lane E: .*gate failed: word check/)
+  assert.match(prompts.resolve, /run the full gate once, on the result of all the merges/)
+  assert.match(prompts.check, /Don't run it again/); assert.match(prompts.check, /gate passed again/); assert.match(prompts.check, /up to m2/)
+  assert.match(prompts.land, /git merge --ff-only resolve-wave-1/); assert.match(prompts.land, /lane-C in \/w\/C, lane-E in \/w\/E/)
+  assert.match(prompts.land, /gate-passed/); assert.doesNotMatch(prompts.land, /lane-H/)
+  // A resolution that never passes its check does not land, and every lane in it keeps the reason.
   const never = fake({
     build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] },
-    integrate: { merged: [], failed: [{ lane: 'A', reason: 'merge conflict' }] },
-    resolve: { status: 'done', worktree: '/w', commit: 'm', tests: 'ok', notes: '' },
+    integrate: { merged: [], failed: [{ lane: 'A', reason: 'merge conflict' }, { lane: 'B', reason: 'merge conflict' }] },
+    resolve: { status: 'done', worktree: '/w', commit: 'm', merged: ['A', 'B'], stopped: [], tests: 'ok', notes: '' },
     check: { verdict: 'FIX', findings: ['still wrong'] },
     redo: { status: 'done', worktree: '/w', commit: 'm', tests: 'ok', notes: '' },
   })
-  const r2 = await run(never.agent, { plan: plan([lane('A')]) })
-  assert.match(r2.lanes[0].reason, /resolving it failed: the resolution still fails review/)
-  assert.ok(!never.calls.includes('land A'))
+  const r2 = await run(never.agent, { plan: plan([lane('A'), lane('B')]) })
+  for (const l of r2.lanes) assert.match(l.reason, /resolving it failed: the resolution still fails review/)
+  assert.ok(!never.calls.some(c => c.startsWith('land')))
 }
 
 // 12. Lanes behind a failed lane, however far down the chain, are skipped with the real reason;
@@ -356,6 +363,33 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   const r = await run(agent, { plan: plan([lane('A')]) })
   assert.deepEqual(r.lanes[0].criteria, [{ issue: 65, criterion: 'works', met: true, evidence: 'TestWorks' }])
   assert.match(r.next, /tick in each merged issue/); assert.match(r.next, /wait a minute/)
+}
+
+// 21. Builders and fix rounds run the plan's quick checks when it has them; the preflight skips the
+//     gate on a commit it already passed on, and the merge steps record that commit; lanes that change
+//     the same docs text are kept apart; the planner works out the quick checks.
+{
+  const prompts = {}
+  const { agent } = fake({
+    preflight: (p) => { prompts.preflight = p; return { ok: true, reason: '' } },
+    build: (p, o) => { prompts.build = p; return built(o.label.split(' ')[1]) },
+    review: (p, o) => o.label === 'review A' ? { verdict: 'FIX', findings: ['x'] } : { verdict: 'PASS', findings: [] },
+    fix: (p) => { prompts.fix = p; return built('A') },
+    recheck: { verdict: 'PASS', findings: [] },
+    integrate: (p) => { prompts.integrate = p; return mergeAll(p) },
+  })
+  await run(agent, { plan: { ...plan([lane('A')]), quick_checks: '3dl check && gofmt -l .' } })
+  assert.match(prompts.build, /run the quick checks, and fix what they find: 3dl check && gofmt -l \./)
+  assert.match(prompts.fix, /run the quick checks, and fix what they find: 3dl check/)
+  assert.match(prompts.preflight, /\/repo\/\.claude\/worktrees\/gate-passed exists and holds the commit main points to/)
+  assert.match(prompts.integrate, /git rev-parse HEAD > "\/repo\/\.claude\/worktrees\/gate-passed"/)
+  const noQuick = fake({ build: (p) => { prompts.build2 = p; return built('A') }, review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
+  await run(noQuick.agent, { plan: plan([lane('A')]) })
+  assert.doesNotMatch(prompts.build2, /quick checks/)
+  const planning = fake({ planner: (p) => { prompts.planner = p; return plan([lane('A')]) } })
+  await run(planning.agent, { issues: [65] })
+  assert.match(prompts.planner, /quick_checks: the commands of the full gate that check without running a test suite/)
+  assert.match(prompts.planner, /existing text of the same docs page/)
 }
 
 console.log('all workflow control-flow tests passed')

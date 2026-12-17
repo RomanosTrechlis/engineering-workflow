@@ -162,6 +162,28 @@ What they said:
 
 The decisions below marked *(after 16 December)* come from these findings.
 
+## What the first wave of 17 December showed
+
+One more milestone of the Go and Postgres project, with the *(after 16 December)* version. These notes cover its first wave, read from the agents' logs while the run went on.
+
+| Step | Time |
+|---|---|
+| Preflight: one gate run on the base | 14m |
+| Five builds | 2m to 27m |
+| Merge step | 14m |
+| Three resolutions, one after another | 72m |
+
+What it said:
+
+1. **The gate takes about 14 minutes**, not the five the preflight decision assumed: Go tests 6.0 minutes, back-office tests 1.3, web 0.6, and the project's public-copy check 6.0. That check builds a copy of the repository without its private parts and runs the whole Go suite on it a second time.
+2. **The wave ran the gate about ten times:** in the preflight, twice in the merge step (with a failing lane and without it), once or twice in each resolution, and once in each resolution's check. Merging and resolving took about 1h26m; the slowest build took 27 minutes.
+3. **Two lanes conflicted in docs.** Lanes C and F added sentences to the same paragraphs as lane A, on a page listing packages and in an experiment's flag table and caveats, and C also in one spot of a Go file. The merge step was right not to keep both sides: the base part of those conflicts wasn't empty.
+4. **One lane failed only on quick checks.** Lane E had no conflict. The gate's word check flagged "vertical" in a CSS property, and the public-copy check flagged a test that named a pack left out of the public copy. Builders ran only targeted tests, so both turned up at the merge, and a one-word fix took a 24-minute resolution. To get past the word check, the resolver also swapped the CSS property for one that behaves differently in older browsers.
+5. **The preflight and the add-only rule did what they were meant to.** The base was clean and passed, and the three real conflicts went to resolvers.
+6. **A lane stopped on a missing tool**, as it should: it needed the official LinkML tool, which isn't installed.
+
+The decisions below marked *(after 17 December)* come from these findings.
+
 ## Decisions
 
 ### A workflow, so the plan lives in code
@@ -185,6 +207,8 @@ A lane is one branch in its own git worktree, worked by one builder and then one
 
 *(After the third run)* Lanes that only add entries to the same list, registry, docs page or test fixture list no longer wait for each other: the run resolves those conflicts, and in the third run that kind of ordering made the chain 11 waves deep. Lanes that rewrite the same functions or types still wait.
 
+*(After 17 December)* Except docs pages: lanes that change the existing text of the same page share a lane or wait for each other. Two of the three conflicts in the first wave of 17 December were sentences added to the same paragraph, and every conflict costs a resolution with a full gate run. Lanes that only add a section, a table row or a list item still run side by side.
+
 Lanes run in waves: a lane starts once every lane it is blocked by has merged, and is skipped if one of them didn't merge, with the lane it waits for named however far down the chain. At most four lanes build at once, because every lane runs tests on the same machine. They run as a pool: the next lane starts as soon as any running lane finishes, instead of waiting for the slowest of a group of four.
 
 ### Pass the plan in, never copy the script
@@ -196,6 +220,8 @@ In both real runs, the orchestrating session copied the workflow script and past
 ### Merge conflicts are resolved in the run *(after the third run)*
 
 A lane that passed review but failed to merge, through a conflict or a failing gate, used to be dropped with every lane behind it. Now a resolver agent merges it onto the current base in a worktree of its own, keeping the behaviour and tests of both sides, and runs the gate. A separate agent checks the resolution with `git show --remerge-diff`, with up to two rework rounds, and a Haiku agent then fast-forwards the base. Lanes are resolved one at a time, because each lands on the base the next one starts from.
+
+*(After 17 December)* The lanes that fail to merge in one wave are resolved together, by one resolver in one worktree. It merges them in order, resolves each, drops a lane it can't resolve correctly, and runs the gate once on the result. One check then reviews every resolution with each merge commit's remerge-diff. It runs targeted tests and the quick checks but not the gate, which has just passed on that commit; a rework still runs the whole gate. Resolving one lane at a time ran the gate twice per lane, which took about 24 minutes a lane on 17 December. The price: a check that still fails after two reworks now holds back every lane of that resolution, not one.
 
 Two failures are left for the user: a permission denial, which only the user can lift, and a checkout that isn't clean. The integration agent marks them with a `permission denied:` or `precondition:` reason so the script can tell them apart.
 
@@ -228,6 +254,8 @@ Claude Code creates each builder's worktree on a branch of its own, which the bu
 ### A preflight check before building *(after 16 December)*
 
 A build run starts with one Haiku agent that checks the base checkout has no changes to tracked files and runs the full gate on the base, in a worktree of its own. If either fails, nothing is built: the run returns the reason and the whole plan as `remaining_plan`. This costs one gate run, about five minutes for the project above, and would have saved the .NET and Go service's 2.5 hours of building lanes that could never merge. It also stops the merge step from blaming lanes for a gate that already fails on the base.
+
+*(After 17 December)* On 17 December the gate took 14 minutes, not five. Whenever the gate passes and the base moves to that commit (in the preflight, the merge step or a landing), the run writes the commit to `.claude/worktrees/gate-passed`. A preflight whose base is still that commit skips the gate, so a batch started after the last one, with no new commits, starts building at once. A change outside the repository, such as a new toolchain version, goes unnoticed then; the merge step's gate still runs.
 
 ### One more try for an agent that ends without a result *(after 16 December)*
 
@@ -297,7 +325,9 @@ Builders and reviewers run only targeted tests, for the modules they changed. Th
 4. If the gate passes, the base branch fast-forwards to the integration branch and the lane worktrees are removed.
 5. If the gate fails and one lane is clearly the cause, that lane is dropped and the gate runs once more. Otherwise nothing merges, and the failing tests are reported.
 
-In the first run, the merge step ran the full gate once per lane and the builders ran it too. That cost two hours and most of the cache rewrites. Now the long waits happen once per wave, in the smallest and cheapest context. Local merges still need no approval, because each one is tested and easy to undo. Pushing and closing issues happen only after the run, when the user says yes.
+In the first run, the merge step ran the full gate once per lane and the builders ran it too. That cost two hours and most of the cache rewrites. Now the long waits happen once per wave, in the smallest and cheapest context.
+
+*(After 17 December)* The plan also carries `quick_checks`: the gate's commands that run in seconds without a test suite, such as formatting, vet, lint and word checks. Builders and fix rounds run them before they finish, so a lane fixes a flagged word in its own worktree instead of in a resolution after the merge. The planner picks them from the gate. A check that runs a test suite stays out, even when part of it is quick. Local merges still need no approval, because each one is tested and easy to undo. Pushing and closing issues happen only after the run, when the user says yes.
 
 ### Lanes start from the local base *(after the first run)*
 
@@ -360,10 +390,20 @@ An estimate, not a measurement, for a run like the third one:
 - **About $2 less** in rebuilt lanes that had stopped, and no hand-built plans in the orchestrating session.
 - **More lanes side by side, and more resolutions.** A shorter chain runs more lanes in parallel; each conflict that causes costs about $1 to resolve.
 
+## Expected effect of the changes after 17 December
+
+An estimate, not a measurement, for a wave like the first one of 17 December:
+
+- **About 40 minutes of merging instead of 86.** Lane E would have fixed its flagged word in its own lane. C and F would go to one resolver with one gate run, about 20 minutes, and a check without a gate run, a few minutes, after the 14-minute merge step.
+- **14 minutes less at the start** of a batch started on the commit the previous batch ended on.
+- **Fewer docs conflicts**, at the price of an extra wave where two lanes change the same docs text.
+
 ## Not verified yet
 
-- A real run of this version. The runs of 16 December used the version before the *(after 16 December)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
-- Whether the Haiku merge step tells an add-only conflict from a real one reliably. The gate still runs after it, and a mistake there sends the lane to the resolver.
+- A real run of this version. The run of 17 December used the *(after 16 December)* version; the *(after 17 December)* changes are tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- Whether one resolver handles several conflicting lanes as well as one, and how often a failing check now holds back lanes that were fine.
+- Whether the planner picks quick checks that really take seconds.
+- Whether the Haiku merge step ever keeps both sides of a real conflict. On 17 December it rightly sent three real conflicts on; the gate still runs after it, and a mistake there sends the lane to the resolver.
 - Whether a retried agent gets through after a sign-in error: that depends on whether Claude Code has refreshed its sign-in by then.
 - That ticking criteria in place keeps the rest of an issue's text exactly as it was. The orchestrating session edits the description or comment; nothing checks it.
 

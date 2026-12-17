@@ -40,11 +40,11 @@ The `dod` skill writes one file per repository with four parts: the gate (the co
 
 A second run takes the approved plan and needs nothing more from the user:
 
-1. A preflight agent checks that the checkout has no uncommitted changes to tracked files and that the full gate passes on the base. If either fails, nothing is built.
-2. Each lane gets a builder in its own git worktree. The builder turns every acceptance criterion into a test, checks that the test fails for the right reason, makes the smallest change that passes it, and runs only the tests for what it touched.
+1. A preflight agent checks that the checkout has no uncommitted changes to tracked files and that the full gate passes on the base, unless it already passed on that exact commit. If either fails, nothing is built.
+2. Each lane gets a builder in its own git worktree. The builder turns every acceptance criterion into a test, checks that the test fails for the right reason, makes the smallest change that passes it, and runs only the tests for what it touched, plus the gate's quick checks such as formatting, lint and word checks.
 3. A separate reviewer reads the diff against the issue. It never edits files. It checks every criterion, reports each as met or not with its evidence, and either passes the lane or lists findings. A fix agent addresses findings, a recheck confirms them, and after two rounds a lane that still fails stops.
 4. When every lane of a wave is done, a merge agent on Haiku merges the lanes into an integration branch, runs the full gate once and fast-forwards the base.
-5. A lane that conflicts goes to a resolver agent. A second agent checks the resolution against both sides, and a third merges it. Conflicts where both sides only added lines, as in a list of packages, the merge agent resolves itself.
+5. The lanes of a wave that conflict go to one resolver agent together, which merges them and runs the gate once. A second agent checks every resolution against both sides, and a third lands them. Conflicts where both sides only added lines, as in a list of packages, the merge agent resolves itself.
 6. Before a wave that runs two or more lanes side by side, a replan agent looks at the code merged so far and regroups the lanes that haven't run, so that lanes about to edit the same new files don't run together and new migrations get different numbers.
 7. At the end, a cleanup agent removes the worktrees and branches the run no longer needs.
 
@@ -127,6 +127,8 @@ Builders and reviewers run only the tests for what they changed. The full gate r
 
 At first, a lane that failed to merge was dropped, and every lane behind it was skipped. In one run a single conflict skipped 16 lanes. Now a resolver merges the lane onto the current base, a separate agent checks the resolution with `git show --remerge-diff`, and only then does it land. In the runs since, 20 of 21 resolutions landed, and in an earlier run one of the checks caught a real bug in a resolution. Only failures the user has to fix, such as a denied command or an uncommitted change, are left alone.
 
+Resolutions used to go one lane at a time, and each ran the full gate twice: once in the resolver and once in the check. On a project whose gate takes 14 minutes, three conflicting lanes took 72 minutes after a 14-minute merge. Now the failed lanes of a wave go to one resolver, which runs the gate once on all of them, and the check runs only the tests the conflicts touched. Two of those three conflicts were sentences added to the same docs paragraph, so lanes that change the same docs text now wait for each other, and the third lane only failed a word check its builder never ran, so builders now run the gate's quick checks.
+
 ### Replanning as the code takes shape
 
 The plan has to guess which files each lane will touch, and in a new repository those guesses are poor. In one batch, four lanes running side by side each added the next database migration, all numbered 0012, and the gate failed on all of them. Replanning before each wave of parallel lanes fixed that: the replan agent sees the real code and gives each lane its own numbers. Since then no migrations have collided. Each replan costs about 50 cents, so it is skipped before a wave of a single lane, where nothing can collide.
@@ -197,6 +199,7 @@ Fresh input is almost nothing (7,000 tokens over 129 issues), because every agen
 
 - It needs work up front. Without small issues that have acceptance criteria, and without a definition of done, the planner has little to go on. Issues without criteria are left out.
 - Parallel lanes conflict. Resolving a conflict costs about $1, and in one batch, before replanning, 15 of 21 lanes needed one.
+- A slow gate makes everything after the build slow. The full gate runs at least once per wave, and on one project a single run takes 14 minutes, half of it a check that runs the whole test suite a second time on a public copy of the repository.
 - The environment is fragile. Missing SDKs, Docker failing to start containers under load, expired sign-ins and trust prompts have all stopped runs. The preflight check and the retry catch some of these, but they can't fix the machine.
 - Cost per issue grows with the size of the issues. On the same project it went from $0.66 to $1.77 as the milestones moved from its first packages to API and restructuring work, with more second fix rounds.
 - An agent reviews an agent. The reviewer is the same model as the builder, so a blind spot they share passes review. Tests and the gate are the only other line of defence.
@@ -208,4 +211,4 @@ Fresh input is almost nothing (7,000 tokens over 129 issues), because every agen
 
 ## What isn't proven yet
 
-The latest changes (the preflight check, the retry, the merge agent resolving add-only conflicts, replanning only before parallel waves, the cleanup and the ticked criteria) are tested only with a fake agent. Whether a cheap model tells an add-only conflict from a real one reliably, and whether a retried agent gets through after an expired sign-in, will only show in the next real runs. The design notes for each part, with every measured run, are in [`issue-pipeline.md`](issue-pipeline.md), [`setup-repo.md`](setup-repo.md), [`dod.md`](dod.md) and [`run-stats.md`](run-stats.md).
+The latest changes (resolving a wave's failed lanes together, checks without a second gate run, quick checks in the lanes, skipping a gate that already passed, and keeping lanes that edit the same docs text apart) are tested only with a fake agent. So is the retry. Whether one resolver handles several conflicting lanes as well as one, whether a retried agent gets through after an expired sign-in, and whether the cheap merge agent ever keeps both sides of a real conflict will only show in the next real runs. In the first real run with the preflight check and the add-only rule, both did what they were meant to. The design notes for each part, with every measured run, are in [`issue-pipeline.md`](issue-pipeline.md), [`setup-repo.md`](setup-repo.md), [`dod.md`](dod.md) and [`run-stats.md`](run-stats.md).
