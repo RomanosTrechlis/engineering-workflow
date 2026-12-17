@@ -29,6 +29,10 @@ The numbers come from adding up usage fields, which a script does exactly and an
 - **The session that started the runs.** Its log mixes the run with everything else said in it, such as design work, tickets and triage, so its share can't be separated reliably.
 - **Billing.** On a subscription, the dollar figure is what the same tokens would cost on the API: useful to compare runs, not a bill.
 
+### Agent time starts at the agent's first real line *(after 16 December)*
+
+An agent's log opens with the session's attachments, stamped with the session's time, which can be hours before the agent ran. Counting from them inflated agent time (110 hours for one 2h22m run) and merged every wave into one. The script now skips those lines when it times an agent.
+
 ## Not verified yet
 
 - The prices. They are the API list prices as of December 2026, kept in one table at the top of the script; Opus 5.5's cache-read price was not checked against Anthropic's pricing page.

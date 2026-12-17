@@ -11,7 +11,9 @@ const lane = (id, blocked = []) => ({ id, issues: [{ number: id.charCodeAt(0), t
 const plan = lanes => ({ repo_root: '/repo', base: 'main', targeted_tests: 'go test ./pkg/...', full_gate: 'go test ./...', done_rules: [], warnings: [], lanes, left_out: [] })
 
 // Fake agent: behaviour per label; records the order of labels.
-function fake(script) {
+function fake(scriptIn) {
+  // The preflight check passes and the cleanup removes nothing, unless a test says otherwise.
+  const script = { preflight: { ok: true, reason: '' }, cleanup: { removed: [], left: [] }, ...scriptIn }
   const calls = []
   const agent = async (prompt, opts) => {
     calls.push(opts.label)
@@ -82,7 +84,7 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
 {
   const { agent, calls } = fake({})
   const r = await run(agent, { plan: plan([lane('A', ['B']), lane('B', ['A'])]) })
-  assert.deepEqual(r.lanes.map(l => l.status), ['skipped', 'skipped']); assert.equal(calls.length, 0)
+  assert.deepEqual(r.lanes.map(l => l.status), ['skipped', 'skipped']); assert.deepEqual(calls, ['preflight', 'cleanup'])
 }
 
 // 6. More than 4 ready lanes run in groups of 4.
@@ -255,11 +257,11 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   })
   const r2 = await run(lossy.agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['A'])]) })
   assert.deepEqual(r2.lanes.map(l => l.lane), ['A', 'B', 'C'])
-  // A chain of waves: a replan after each wave that leaves two or more lanes, none after the rest.
+  // A chain of waves: a replan only before a wave that runs two or more lanes side by side.
   const chain = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: mergeAll })
   await run(chain.agent, { plan: plan([lane('A'), lane('B', ['A']), lane('C', ['B']), lane('D', ['B']), lane('E', ['C'])]) })
   assert.deepEqual(chain.calls.filter(c => c === 'replan' || c.startsWith('integrate')),
-    ['integrate wave 1', 'replan', 'integrate wave 2', 'replan', 'integrate wave 3', 'integrate wave 4'])
+    ['integrate wave 1', 'integrate wave 2', 'replan', 'integrate wave 3', 'integrate wave 4'])
   // A wave that merges nothing changes no code, so no replan.
   const none = fake({ build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [] }, integrate: { merged: [], failed: [{ lane: 'A', reason: 'permission denied: gate' }] } })
   await run(none.agent, { plan: plan([lane('A'), lane('B'), lane('C', ['A']), lane('D', ['A'])]) })
@@ -288,6 +290,72 @@ const mergeAll = (p) => ({ merged: [...p.matchAll(/- lane (\w+):/g)].map(m => m[
   assert.match(r.next, /run-stats/)
   const planned = await run(fake({ planner: plan([lane('A')]) }).agent, { issues: [65] })
   assert.match(planned.next, /export const meta/)
+}
+
+// 16. The build run first checks that the checkout is clean and the gate passes on the base; if
+//     not, it builds nothing and hands back the whole plan to run again.
+{
+  let prompt
+  const { agent, calls } = fake({ preflight: (p) => { prompt = p; return { ok: false, reason: 'docs/x.md is modified' } }, build: (p, o) => built('A') })
+  const r = await run(agent, { plan: plan([lane('A'), lane('B', ['A'])]) })
+  assert.deepEqual(calls, ['preflight'])
+  assert.match(r.error, /Nothing was built: docs\/x\.md is modified/)
+  assert.deepEqual(r.remaining_plan.lanes.map(l => l.id), ['A', 'B'])
+  assert.match(prompt, /untracked-files=no/); assert.match(prompt, /Run the full gate there: go test \.\/\.\.\./)
+}
+
+// 17. An agent that ends without a result (an API or sign-in error) is tried once more.
+{
+  let first = true
+  const { agent, calls } = fake({
+    build: (p, o) => { if (o.label === 'build A' && first) { first = false; return undefined } return built('A') },
+    review: { verdict: 'PASS', findings: [], criteria: [] }, integrate: mergeAll,
+  })
+  const r = await run(agent, { plan: plan([lane('A')]) })
+  assert.equal(r.lanes[0].status, 'merged'); assert.ok(calls.includes('build A (retry)'))
+  const dead = fake({ integrate: mergeAll })
+  const r2 = await run(dead.agent, { plan: plan([lane('A'), lane('B', ['A'])]) })
+  assert.match(r2.lanes[0].reason, /ended without a result twice/)
+  assert.deepEqual(dead.calls.filter(c => c.startsWith('build')), ['build A', 'build A (retry)'])
+}
+
+// 18. The planner checks the folder it starts in and never moves elsewhere to find the repository;
+//     the merge step keeps both sides of a conflict where both only added lines.
+{
+  let plannerPrompt, mergePrompt
+  await run(fake({ planner: (p) => { plannerPrompt = p; return plan([lane('A')]) } }).agent, { issues: [65] })
+  assert.match(plannerPrompt, /without changing directory/); assert.match(plannerPrompt, /Never cd elsewhere/)
+  await run(fake({ build: built('A'), review: { verdict: 'PASS', findings: [], criteria: [] }, integrate: (p) => { mergePrompt = p; return mergeAll(p) } }).agent, { plan: plan([lane('A')]) })
+  assert.match(mergePrompt, /merge\.conflictStyle=diff3/); assert.match(mergePrompt, /keep both sides/)
+}
+
+// 19. The run ends by cleaning up worktrees and branches, keeping those of lanes that didn't merge,
+//     and reports what it couldn't remove.
+{
+  let prompt
+  const { agent, calls } = fake({
+    build: (p, o) => built(o.label.split(' ')[1]), review: { verdict: 'PASS', findings: [], criteria: [] },
+    integrate: (p) => p.includes('lane B:') ? { merged: [], failed: [{ lane: 'B', reason: 'permission denied: gate' }] } : mergeAll(p),
+    cleanup: (p) => { prompt = p; return { removed: ['lane-A'], left: ['wf_x-3: a file is in use'] } },
+  })
+  const r = await run(agent, { plan: plan([lane('A'), lane('B', ['A'])]) })
+  assert.equal(calls.at(-1), 'cleanup')
+  const keepLine = prompt.match(/Keep these branches[^\n]*/)[0]
+  assert.match(keepLine, /lane-B/); assert.doesNotMatch(keepLine, /lane-A/)
+  assert.deepEqual(r.left_over, ['wf_x-3: a file is in use'])
+}
+
+// 20. Reviews report each acceptance criterion; a recheck updates them; the result carries the final
+//     answers so the issue's checklist can be ticked after the push, which waits a minute first.
+{
+  const { agent } = fake({
+    build: built('A'), fix: built('A'), integrate: mergeAll,
+    review: (p) => { assert.match(p, /every acceptance criterion/); return { verdict: 'FIX', findings: ['x'], criteria: [{ issue: 65, criterion: 'works', met: false, evidence: 'no test' }] } },
+    recheck: (p) => { assert.match(p, /#65 works: not met/); return { verdict: 'PASS', findings: [], criteria: [{ issue: 65, criterion: 'works', met: true, evidence: 'TestWorks' }] } },
+  })
+  const r = await run(agent, { plan: plan([lane('A')]) })
+  assert.deepEqual(r.lanes[0].criteria, [{ issue: 65, criterion: 'works', met: true, evidence: 'TestWorks' }])
+  assert.match(r.next, /tick in each merged issue/); assert.match(r.next, /wait a minute/)
 }
 
 console.log('all workflow control-flow tests passed')

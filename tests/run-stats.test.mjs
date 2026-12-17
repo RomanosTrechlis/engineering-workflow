@@ -18,7 +18,7 @@ const agent = (id, label, lines) => {
 const sonnet = 'claude-sonnet-5-5', haiku = 'claude-haiku-5-5'
 
 // A request logged twice counts once, with its last usage: 1M cache reads, 100k output = $0.10 + $1.00.
-agent('b', 'build A', [line(0, sonnet, { cache_read_input_tokens: 1e6, output_tokens: 50000 }, 'r1'), line(10, sonnet, { cache_read_input_tokens: 1e6, output_tokens: 100000 }, 'r1')])
+agent('b', 'build A', [JSON.stringify({ type: 'attachment', timestamp: '2026-12-16T08:00:00.000Z' }), line(0, sonnet, { cache_read_input_tokens: 1e6, output_tokens: 50000 }, 'r1'), line(10, sonnet, { cache_read_input_tokens: 1e6, output_tokens: 100000 }, 'r1')])
 // 1k input and 200k 5-minute cache writes = $0.002 + $0.50.
 agent('r', 'review A', [line(10, sonnet, { input_tokens: 1000, cache_creation: { ephemeral_5m_input_tokens: 200000, ephemeral_1h_input_tokens: 0 } }, 'r2'), line(12, sonnet, {}, 'r2b')])
 // Haiku: 90k reads + 1k output = $0.0014; a prompt over 100k costs five times: 120k reads + 1k output = $0.0085.
@@ -42,6 +42,7 @@ const B = r.lanes.find(l => l.id === 'B'); assert.equal(B.resolved, true); near(
 assert.match(r.text, /Issues merged: 3 of 4/)
 assert.match(r.text, /agents waiting to start 2m/)
 assert.match(r.text, /\| 1 \| A, B \| 17m \|/)
+assert.equal(r.lanes.find(l => l.id === 'A').minutes, 12) // the attachment line's early time is not the agent's start
 assert.deepEqual(parseLabel('redo merge C (2)'), { step: 'redo merge', lane: 'C' })
 assert.deepEqual(parseLabel('integrate wave 3'), { step: 'integrate' })
 assert.equal(price(haiku, 150000)[0], 0.5); assert.equal(price('claude-sonnet-5-5', 150000)[0], 2)

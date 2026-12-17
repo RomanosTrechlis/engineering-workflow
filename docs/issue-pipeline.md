@@ -133,6 +133,35 @@ What it said:
 
 The decisions below marked *(after the fourth run)* come from these findings.
 
+## What the runs of 15 and 16 December showed
+
+Eight batches over two days on three repositories: four more milestones of the fourth run's project, two small batches of a Go tool, and a .NET and Go service. The milestones after the first two used the *(after the fourth run)* version. Costs come from the `run-stats` skill, at API list prices, for agents only.
+
+| Batch | Issues merged | Build runs | Build time | Cost | Per issue |
+|---|---|---|---|---|---|
+| Go and Postgres, milestone 1 | 36 of 37 | 1 | 1h35m | $23.61 | $0.66 |
+| Go and Postgres, milestone 2 | 39 of 39 | 2 | 2h57m | $33.69 | $0.86 |
+| Go and Postgres, milestone 3 | 12 of 12 | 3 | 1h34m | $16.87 | $1.41 |
+| Go and Postgres, milestones 4 and 5 | 24 of 24 | 1 | 2h22m | $33.59 | $1.40 |
+| Go and Postgres, milestone 6 | 18 of 18 | 1 | 3h07m | $31.80 | $1.77 |
+| Go tool, two batches | 5 of 5 | 2 | 1h42m | $9.38 | $1.88 |
+| .NET and Go service | 0 of 3 | 2 | 2h24m | $9.57 | — |
+
+What they said:
+
+1. **The fourth run's changes worked.** With a replan before every wave, the planner reserved migration numbers per lane, and no migrations collided again (seven merges in milestone 2 needed resolving for that). With the gate running two test packages at a time, Docker stopped failing. GitHub closed issues from their `Closes #n` lines, and all 11 resolutions of 16 December landed.
+2. **Cost per issue rose** from about $0.70 to $1.40–1.77. The later milestones had bigger issues and more second fix rounds, with findings that were real bugs. Replans added $1.50–2.20 per batch.
+3. **A run that could never merge built for hours.** In the .NET and Go service, a modified tracked file blocked the merge after 55 minutes of building, and in the second run the gate needed an SDK that wasn't installed, found after 89 minutes. The plan had warned about both.
+4. **A sign-in expired in the middle of a run.** One builder ended with "401 OAuth access token has expired", its lane counted as stopped, the six lanes behind it were skipped, and the milestone took two more runs.
+5. **A session outside the repository.** A build run failed at once because its session's folder wasn't a git repository, although the plan run from the same session had passed: the planner had moved into the repository to look for it. Another batch from such a session waited 35 minutes before its first agents started.
+6. **Half of the resolutions were only two lanes adding lines** to the same list, mostly a docs page listing packages, at about $1 each.
+7. **Four of the eleven replans in two milestones** came before a wave of a single lane, where nothing can collide.
+8. **Leftover worktrees and branches** from earlier runs had to be removed by hand before later runs.
+9. **Issues were closed by hand anyway:** the orchestrating session checked which issues were still open seconds after the push, before GitHub had processed it.
+10. **Acceptance-criteria checklists stayed unticked** in the issues, although every lane's review had checked them.
+
+The decisions below marked *(after 16 December)* come from these findings.
+
 ## Decisions
 
 ### A workflow, so the plan lives in code
@@ -178,7 +207,9 @@ The tests-first rule said a builder must never change the tests it wrote first, 
 
 The plan guesses which files each lane will touch, and the guesses go stale as lanes merge. After every wave that merged something, while more than one lane is left, a replan agent looks at the code merged so far and regroups the lanes that haven't run: same issues, new files, order and grouping. It chains or bundles lanes that would edit the same new code, and gives lanes that run side by side their own numbers for numbered files such as migrations; builders use exactly those file names. Because the issues don't change, it needs no approval. The script checks the result, which must cover every remaining issue exactly once with valid lane ids; otherwise the lanes stay as they were.
 
-A replan costs about $0.45 and 2 minutes, so about $3 for a seven-wave run. In the fourth run, the collisions that replans before each wave would have caught cost about $6 in resolutions and much of a second run. *(After the third run, the run replanned only once, after its first wave, and only for a new repository.)*
+*(After 16 December)* It replans only before a wave that will run two or more lanes side by side: a lone lane can't collide with anything, and four of eleven replans in two milestones were spent before such waves.
+
+A replan costs about $0.45–0.55 and 2 minutes, so about $3 for a seven-wave run. In the fourth run, the collisions that replans before each wave would have caught cost about $6 in resolutions and much of a second run. *(After the third run, the run replanned only once, after its first wave, and only for a new repository.)*
 
 ### Issues close through `Closes #n` *(after the fourth run)*
 
@@ -193,6 +224,30 @@ When the gate fails because a container, database, service or the network didn't
 ### Builders delete their worktree's first branch *(after the fourth run)*
 
 Claude Code creates each builder's worktree on a branch of its own, which the builder leaves for `lane-<id>`. The builder now deletes that branch with `git branch -d @{-1}`, so runs stop leaving dozens of them behind.
+
+### A preflight check before building *(after 16 December)*
+
+A build run starts with one Haiku agent that checks the base checkout has no changes to tracked files and runs the full gate on the base, in a worktree of its own. If either fails, nothing is built: the run returns the reason and the whole plan as `remaining_plan`. This costs one gate run, about five minutes for the project above, and would have saved the .NET and Go service's 2.5 hours of building lanes that could never merge. It also stops the merge step from blaming lanes for a gate that already fails on the base.
+
+### One more try for an agent that ends without a result *(after 16 December)*
+
+Every agent call goes through one helper: an agent that ends with no result, such as after an API or sign-in error, is started once more, with "(retry)" in its label. A lane is marked stopped only after both tries, with a reason that says so, instead of "the builder stopped".
+
+### Two lanes adding lines to the same place merge in the merge step *(after 16 December)*
+
+The merge step merges with `merge.conflictStyle=diff3`. When the base part of every conflict is empty, both sides only added lines, as in a list, a table or a registry: the Haiku agent keeps both, the earlier lane's lines first, and the gate then runs as usual. Only other conflicts go to the resolver, which costs about $1 each.
+
+### Cleaning up at the end of a run *(after 16 December)*
+
+A last Haiku agent removes the pipeline's own worktrees and branches (`lane-*`, `integrate-wave-*`, `resolve-*`, `worktree-wf_*` and the preflight worktree), keeping those of lanes that didn't merge, and runs `git worktree prune`. It uses `git worktree remove` and `git branch -d`, which refuse a worktree with uncommitted changes and a branch that isn't merged, and it leaves every other branch and worktree alone. What it couldn't remove, such as a worktree with a file in use on Windows, comes back as `left_over`.
+
+### Ticking acceptance criteria *(after 16 December)*
+
+A lane's review now reports every acceptance criterion as met or not, with its evidence, and a recheck updates those answers. The result carries the final answers per lane. After the push, the orchestrating session ticks the met criteria in each issue's own checklist, in the description or a comment such as the Agent Brief, and lists them as a ticked checklist in a pull request when there is one. Unmet criteria stay unticked, and after-push checks keep their own checklist comment.
+
+### Waiting before checking which issues are still open *(after 16 December)*
+
+GitHub closes issues from `Closes #n` lines within about a minute of a push. The orchestrating session now waits a minute before checking, and closes by hand only what is still open.
 
 ### Restarting with the remaining plan *(after the third run)*
 
@@ -307,9 +362,10 @@ An estimate, not a measurement, for a run like the third one:
 
 ## Not verified yet
 
-- A real run of this version. The fourth real run used the version before the *(after the fourth run)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
-- Whether replans before every wave really number migrations apart and keep lanes that share new files out of the same wave: that is the replan agent's judgment, which the control-flow tests can't check.
-- That GitHub closes every issue on the push. It needs the `Closes #n` lines to reach the default branch; with another base branch, the issues close only when it reaches the default branch.
+- A real run of this version. The runs of 16 December used the version before the *(after 16 December)* changes; this one is tested only with a fake `agent()` (`tests/issue-pipeline.test.mjs`).
+- Whether the Haiku merge step tells an add-only conflict from a real one reliably. The gate still runs after it, and a mistake there sends the lane to the resolver.
+- Whether a retried agent gets through after a sign-in error: that depends on whether Claude Code has refreshed its sign-in by then.
+- That ticking criteria in place keeps the rest of an issue's text exactly as it was. The orchestrating session edits the description or comment; nothing checks it.
 
 ## How to measure a run
 

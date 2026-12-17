@@ -32,7 +32,8 @@ export function agentStats(file) {
   const requests = new Map()
   let start = null, end = null
   for (const o of readJsonLines(file)) {
-    if (o.timestamp) { start ??= o.timestamp; end = o.timestamp }
+    // An agent's log opens with the session's attachments, stamped with the session's time, not the agent's.
+    if (o.timestamp && o.type !== 'attachment') { start ??= o.timestamp; end = o.timestamp }
     if (o.type === 'assistant' && o.message) requests.set(o.requestId || o.message.id, o.message)
   }
   const s = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, start, end }

@@ -68,6 +68,24 @@ const REVIEW_SCHEMA = {
   properties: { verdict: { type: 'string', enum: ['PASS', 'FIX'] }, findings: strs },
 }
 
+// A lane's reviews also say, criterion by criterion, whether it is met: after the push, Claude ticks
+// the confirmed ones in the issue's own checklist.
+const LANE_REVIEW_SCHEMA = {
+  type: 'object',
+  required: ['verdict', 'findings', 'criteria'],
+  properties: {
+    ...REVIEW_SCHEMA.properties,
+    criteria: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['issue', 'criterion', 'met', 'evidence'],
+        properties: { issue: { type: 'integer' }, criterion: str, met: { type: 'boolean' }, evidence: str },
+      },
+    },
+  },
+}
+
 const MERGE_SCHEMA = {
   type: 'object',
   required: ['merged', 'failed'],
@@ -115,6 +133,14 @@ const NO_INSTALL = 'If a command needs a toolchain that is missing here (a JDK, 
 const ENV_RETRY = 'If the gate fails because something in the environment did not start or could not be reached (a container, a database, a service, the network) rather than on a test assertion, run it once more before treating it as a failure.'
 const WAITING = 'When a command runs for minutes, wait for it with one blocking command per check, for as long as your tool allows, instead of short polls: every check after a few idle minutes re-sends your whole context.'
 
+// An agent that ends with no result (an API or sign-in error, or no worktree) gets one more try.
+async function call(prompt, opts) {
+  const first = await agent(prompt, opts)
+  if (first != null) return first
+  log(`${opts.label} ended without a result; trying once more`)
+  return agent(prompt, { ...opts, label: `${opts.label} (retry)` })
+}
+
 const A = args || {}
 
 // ---------- First run: plan ----------
@@ -126,10 +152,10 @@ if (!A.plan) {
     : null
   if (!which) return { error: 'Give args {issues: [numbers]}, {label} or {milestone}.' }
 
-  const plan = await agent(
+  const plan = await call(
     `Plan an issue pipeline run for ${which}. Change nothing: read only.
 
-0. Run \`git rev-parse --show-toplevel\`. If this isn't a git repository, or the current directory isn't its top level, set repo_root to "" and stop. Otherwise set repo_root to that path.
+0. Before anything else, and without changing directory, run \`git rev-parse --show-toplevel\` and \`pwd\`. If this isn't a git repository, or the directory you started in isn't its top level, set repo_root to "" and stop: the build run makes its worktrees in the session's folder, so anywhere else it fails or waits for a trust prompt. Never cd elsewhere to look for the repository. Otherwise set repo_root to that path.
 1. Read each issue with \`gh issue view <n> --json number,title,body,labels,state,comments\` (for a label or milestone, list them first with \`gh issue list\`).
    - If a comment starts with "## Agent Brief" (written by triage), the newest such comment is the contract: take What to build from its desired behaviour, the acceptance criteria and the out-of-scope list from it. The body is background.
    - Otherwise use the body. What to build: the "## What to build" section, or a one-paragraph summary of the body. Acceptance criteria: the checklist under "## Acceptance criteria" (or "## Done when"). Out of scope: an "Out of scope" list, if any.
@@ -185,7 +211,7 @@ async function runLane(lane) {
   const branch = `lane-${lane.id}`
   const brief = `Lane ${lane.id}. Base branch: ${base}. Targeted tests: ${plan.targeted_tests}\nLikely files: ${lane.files.join(', ')}\n\n${issuesText(lane)}`
 
-  const build = await agent(
+  const build = await call(
     `You implement the GitHub issues below, test-first, in this worktree, one issue at a time in the order given.
 
 0. This worktree may have been created from another commit. Start the lane from the local base: \`git switch -c ${branch} ${base}\` (if ${branch} already exists, switch to it and rebase it on ${base}). Delete the branch this worktree was created on, which is now unused: \`git branch -d @{-1}\` (ignore it if that fails). Then check that the targeted test command runs at all here, on one small existing test. ${NO_INSTALL}
@@ -199,29 +225,29 @@ In your report: status "done" or "stopped", the branch (${branch}), the worktree
 ${brief}`,
     { label: `build ${lane.id}`, phase: 'Build', model: MODEL, effort: 'high', isolation: 'worktree', schema: BUILD_SCHEMA },
   )
-  if (!build || build.status !== 'done') return { lane: lane.id, status: 'stopped', reason: build ? build.notes : 'the builder stopped' }
+  if (!build || build.status !== 'done') return { lane: lane.id, status: 'stopped', reason: build ? build.notes : 'the builder ended without a result twice: an API or sign-in error, or no worktree could be made (see its log)' }
 
   const reviewBrief = `Worktree: ${build.worktree} (cd there for every command and use absolute paths). Branch: ${build.branch}. Base: ${base}. Targeted tests: ${plan.targeted_tests}
 Builder's report: commits ${build.commits.join('; ')}. Tests: ${build.tests}. Notes: ${build.notes}
 
 ${issuesText(lane)}`
 
-  let review = await agent(
+  let review = await call(
     `You review one branch against the GitHub issues it implements. You never edit files: you are the independent second look.
 
 1. Read the issues and \`git diff ${base}...${build.branch}\`. Open other files only where the diff needs context.
 2. Check that every acceptance criterion is met and has a test that would fail without the change; that nothing was built the issues don't ask for and nothing listed as out of scope was changed; that the definition of done's rules are followed; that any \`test: correct\` commit is backed by the issue and weakens no criterion; that each issue's completing commit ends with \`Closes #n\`; and that edge cases, error handling and existing callers are covered.
 3. Run only targeted tests for what you doubt. The full gate runs later, once per wave. ${NO_INSTALL}
 
-Verdict PASS or FIX. Each finding: file:line and the change needed. No praise, no summary. ${REPORT}
+Verdict PASS or FIX. Each finding: file:line and the change needed. No praise, no summary. Also report every acceptance criterion of every issue, worded as in the issue: met or not, and the evidence, such as the test that checks it. ${REPORT}
 
 ${reviewBrief}`,
-    { label: `review ${lane.id}`, phase: 'Review', model: MODEL, effort: 'high', schema: REVIEW_SCHEMA },
+    { label: `review ${lane.id}`, phase: 'Review', model: MODEL, effort: 'high', schema: LANE_REVIEW_SCHEMA },
   )
 
   for (let round = 1; review && review.verdict === 'FIX' && round <= MAX_FIX_ROUNDS; round++) {
     const findings = review.findings.map((f, n) => `${n + 1}. ${f}`).join('\n')
-    const fix = await agent(
+    const fix = await call(
       `You continue lane ${lane.id}. Work in ${build.worktree} on branch ${build.branch} (cd there for every command). A reviewer found the problems below. Fix them as new commits (never amend) and rerun the targeted tests they touch. Do not change the agreed tests unless a finding says one is wrong. ${NO_INSTALL} ${WAITING} ${REPORT}
 
 Findings:
@@ -231,18 +257,22 @@ ${issuesText(lane)}`,
       { label: `fix ${lane.id} (${round})`, phase: 'Build', model: MODEL, effort: 'high', schema: BUILD_SCHEMA },
     )
     if (!fix || fix.status !== 'done') return { lane: lane.id, status: 'stopped', reason: fix ? fix.notes : 'the fix stopped' }
-    review = await agent(
+    review = await call(
       `Recheck lane ${lane.id}. Work in ${build.worktree} (cd there for every command). Check only whether these earlier findings are fixed by the new commits (${fix.commits.join('; ')}), and whether the fixes broke anything nearby. Do not review the rest again. Verdict PASS or FIX, with any finding still open. ${REPORT}
 
 Earlier findings:
-${findings}`,
-      { label: `recheck ${lane.id} (${round})`, phase: 'Review', model: MODEL, effort: 'high', schema: REVIEW_SCHEMA },
+${findings}
+
+Report every acceptance criterion again, met or not, with its evidence: keep the earlier review's answer for a criterion the fixes didn't touch, and check again those it found not met.
+Earlier review's criteria:
+${(review.criteria || []).map(c => `- #${c.issue} ${c.criterion}: ${c.met ? 'met' : 'not met'} (${c.evidence})`).join('\n')}`,
+      { label: `recheck ${lane.id} (${round})`, phase: 'Review', model: MODEL, effort: 'high', schema: LANE_REVIEW_SCHEMA },
     )
   }
 
   if (!review) return { lane: lane.id, status: 'stopped', reason: 'the reviewer stopped' }
   if (review.verdict !== 'PASS') return { lane: lane.id, status: 'stopped', reason: `still failing review after ${MAX_FIX_ROUNDS} fix rounds: ${review.findings.join(' | ')}` }
-  return { lane: lane.id, status: 'ready', branch: build.branch, worktree: build.worktree, commits: build.commits }
+  return { lane: lane.id, status: 'ready', branch: build.branch, worktree: build.worktree, commits: build.commits, criteria: review.criteria || [] }
 }
 
 // A lane that passed review but failed to merge (a conflict, or a gate failure) gets a resolver,
@@ -254,7 +284,7 @@ async function resolveLane(lane, o) {
 Full gate: ${plan.full_gate}
 
 ${issuesText(lane)}`
-  const first = await agent(
+  const first = await call(
     `Merge one lane that failed to merge. Never push and never move ${base}. ${DENIED}
 
 1. In ${root}: if a resolve-${id} worktree or branch is left from an earlier attempt, remove it (\`git worktree remove --force\`, \`git branch -D resolve-${id}\`).
@@ -275,7 +305,7 @@ ${context}`,
   let notes = first.notes
   let check
   for (let round = 0; ; round++) {
-    check = await agent(
+    check = await call(
       `Review a merge resolution. You never edit files. Worktree: ${worktree} (cd there for every command). Merge commit: ${first.commit}${head !== first.commit ? `, reworked up to ${head}` : ''}.
 Check with \`git show --remerge-diff ${first.commit}\`${head !== first.commit ? ` and \`git diff ${first.commit} ${head}\`` : ''}, and the diffs against both parents, that no behaviour, test or fixture of either side was lost or weakened, that the resolution is correct, and that the definition of done is met. Run the full gate. ${ENV_RETRY} ${NO_INSTALL} ${WAITING}
 Resolver's notes: ${notes}
@@ -286,7 +316,7 @@ ${context}`,
       { label: `check merge ${id}`, phase: 'Review', model: MODEL, effort: 'high', schema: REVIEW_SCHEMA },
     )
     if (!check || check.verdict === 'PASS' || round === MAX_FIX_ROUNDS) break
-    const redo = await agent(
+    const redo = await call(
       `Fix these review findings on the merge resolution in ${worktree} (cd there for every command) as new commits, never amending, then run the full gate. Never push and never move ${base}. ${ENV_RETRY} ${DENIED} ${WAITING} ${REPORT}
 
 Findings:
@@ -301,12 +331,37 @@ ${context}`,
   }
   if (!check) return 'the resolution reviewer stopped'
   if (check.verdict !== 'PASS') return `the resolution still fails review: ${check.findings.join(' | ')}`
-  const land = await agent(
+  const land = await call(
     `In ${root}: check that ${base} is checked out and \`git status --porcelain --untracked-files=no\` is empty, then run \`git merge --ff-only resolve-${id}\`. Never push and never force. If it succeeds, remove the resolve-${id} worktree and branch, and the lane's worktree ${o.worktree} (\`git worktree remove\`) and branch ${o.branch} (\`git branch -d\`). ${DENIED} Report whether ${base} now contains ${head}. ${REPORT}`,
     { label: `land ${id}`, phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: LAND_SCHEMA },
   )
   if (!land || !land.merged) return land ? land.notes : 'the landing agent stopped'
   return null
+}
+
+// Before building anything: a lane can only merge if the checkout is clean and the gate passes on
+// the base, so check both first, instead of finding out after hours of building.
+const PREFLIGHT_SCHEMA = { type: 'object', required: ['ok', 'reason'], properties: { ok: { type: 'boolean' }, reason: str } }
+const pre = await call(
+  `Check that this pipeline run can merge, before anything is built. Repository: ${root}. Base: ${base}. Never push, never change ${base}, never install anything. ${DENIED}
+
+1. In ${root}: check that ${base} is checked out and \`git status --porcelain --untracked-files=no\` is empty (untracked files don't matter). If not, stop: ok false, naming the changed files.
+2. Make a worktree of ${base}: \`git worktree add --detach "${root}/.claude/worktrees/preflight" ${base}\`, after removing a leftover one with \`git worktree remove --force\`. Run the full gate there: ${plan.full_gate}
+   ${ENV_RETRY} ${WAITING}
+3. Remove the worktree.
+
+ok true if the checkout was clean and the gate passed. Otherwise ok false, and in reason what failed: the changed files, or the failing command with its first error lines and whether a toolchain or service is missing or tests fail. ${REPORT}`,
+  { label: 'preflight', phase: 'Plan', model: GATE_MODEL, effort: 'medium', schema: PREFLIGHT_SCHEMA },
+)
+if (!pre || !pre.ok) {
+  return {
+    mode: 'run',
+    base,
+    lanes: [],
+    error: `Nothing was built: ${pre ? pre.reason : 'the preflight check ended without a result'}`,
+    remaining_plan: { ...plan, warnings: [], left_out: [] },
+    next: 'Tell the user why the run did not start and what to fix: commit or stash the changed files, install the missing toolchain or service, or fix the gate on the base. Once it is fixed, run issue-pipeline again with args {plan: remaining_plan}, through a generated wrapper if it is too large to type.',
+  }
 }
 
 // Lanes run in waves: a lane starts once every lane it is blocked by has merged.
@@ -324,7 +379,7 @@ async function replan() {
   const done = lanes.filter(l => l.id in results)
   const rest = lanes.filter(l => !(l.id in results))
   if (!rest.length) return
-  const r = await agent(
+  const r = await call(
     `Replan the rest of an issue pipeline run. Change nothing: read only. Repository: ${root}. Base: ${base}.
 The plan guessed which files each lane touches, and lanes have merged into ${base} since: look at what they changed (\`git log --stat\` on ${base}) and search the code to find the files each remaining issue will really touch. Lanes that would run side by side must not collide: chain or bundle lanes that would edit the same new code, and number new numbered files apart.
 
@@ -387,7 +442,7 @@ while (pendingIds().length) {
   const toMerge = outcomes.filter(o => o.status === 'ready')
   if (toMerge.length) {
     const integration = `integrate-wave-${wave}`
-    const m = await agent(
+    const m = await call(
       `Integrate wave ${wave} into ${base}. Repository: ${root}. Never push.
 
 Lanes, in this order:
@@ -395,7 +450,7 @@ ${toMerge.map(o => `- lane ${o.lane}: branch ${o.branch}, worktree ${o.worktree}
 
 1. In ${root}: check that ${base} is checked out and \`git status --porcelain --untracked-files=no\` is empty (untracked files such as .claude/worktrees don't matter). If not, stop and report every lane as failed with a reason that starts "precondition:".
 2. Create the integration worktree: \`git worktree add "${root}/.claude/worktrees/${integration}" -b ${integration} ${base}\`.
-3. In it, merge each lane branch in order with \`git merge --no-ff <branch>\`, with a merge message that names the lane and ends with one \`Closes #n\` line for each of its issues. If one conflicts, run \`git merge --abort\`, mark that lane failed ("merge conflict in <files>") and go on.
+3. In it, merge each lane branch in order with \`git -c merge.conflictStyle=diff3 merge --no-ff <branch>\`, with a merge message that names the lane and ends with one \`Closes #n\` line for each of its issues. If it conflicts, look at each conflict: when the base part of every one (between \`|||||||\` and \`=======\`) is empty, both sides only added lines, as in a list, a table or a registry. Then keep both sides, this branch's lines after the ones already there, \`git add\` the files and commit the merge. Otherwise run \`git merge --abort\`, mark that lane failed ("merge conflict in <files>") and go on.
 4. Run the full gate once, in the integration worktree: ${plan.full_gate}
    ${WAITING} ${NO_INSTALL}
 5. If the gate passes: in ${root}, \`git merge --ff-only ${integration}\`. Then remove the integration worktree and branch, and for each merged lane its worktree (\`git worktree remove\`) and branch (\`git branch -d\`).
@@ -422,8 +477,25 @@ Report the lane ids merged into ${base} (the bare ids, such as "A", not branch n
       else o.reason = `${o.reason}; resolving it failed: ${why}`
     }
   }
-  if (outcomes.some(o => o.status === 'merged') && pendingIds().length > 1) await replan()
+  // Replan only before a wave that runs lanes side by side: a lone lane can't collide with anything.
+  const nextWave = pendingIds().filter(id => byId[id].blocked_by_lanes.every(b => merged.has(b)))
+  if (outcomes.some(o => o.status === 'merged') && nextWave.length > 1) await replan()
 }
+
+// Worktrees and branches left behind pile up across runs (on Windows a removal fails while a file is open).
+const CLEANUP_SCHEMA = { type: 'object', required: ['removed', 'left'], properties: { removed: strs, left: strs } }
+const keep = lanes.filter(l => l.id in results && !merged.has(l.id)).map(l => `lane-${l.id}`)
+const cleanup = await call(
+  `Clean up after an issue pipeline run in ${root}. Never push, never change ${base}, never force-delete a branch. ${DENIED}
+Keep these branches and their worktrees, which hold work that didn't merge: ${keep.join(', ') || 'none'}.
+
+1. List the worktrees (\`git worktree list\`) and branches. Only these belong to the pipeline: branches named lane-*, integrate-wave-*, resolve-* and worktree-wf_*, and worktrees in ${root}/.claude/worktrees whose folder is named wf_*, integrate-wave-*, resolve-* or preflight. Leave every other branch and worktree alone.
+2. Remove each pipeline worktree that isn't kept (\`git worktree remove\`, which refuses one with uncommitted changes: leave such a worktree), then delete the pipeline branches that aren't kept with \`git branch -d\`, which refuses a branch that isn't merged into ${base}: leave such a branch.
+3. \`git worktree prune\`.
+
+Report what you removed, and what you left, each with its reason (unmerged commits, uncommitted changes, a file in use). ${REPORT}`,
+  { label: 'cleanup', phase: 'Merge', model: GATE_MODEL, effort: 'medium', schema: CLEANUP_SCHEMA },
+)
 
 const notMerged = lanes.filter(l => !merged.has(l.id))
 return {
@@ -435,8 +507,9 @@ return {
     after_push: l.issues.filter(i => i.after_push && i.after_push.length).map(i => ({ issue: i.number, checks: i.after_push })),
   })),
   ...(replanWarnings.length ? { replan_warnings: replanWarnings } : {}),
+  ...(cleanup && cleanup.left.length ? { left_over: cleanup.left } : {}),
   ...(notMerged.length ? {
     remaining_plan: { ...plan, warnings: [], left_out: [], lanes: notMerged.map(l => ({ ...l, blocked_by_lanes: l.blocked_by_lanes.filter(b => !merged.has(b)) })) },
   } : {}),
-  next: 'Summarise per lane for the user: issues, status, which lanes needed a merge resolved, and the reason for anything not merged; mention replan_warnings if any. Then run /engineering-workflow:run-stats on this run\'s transcript folder (with the plan run\'s, and earlier build runs\' of the same batch) and include its summary and per-wave table. If remaining_plan is present, say what the user must fix first (a permission, a toolchain, a decision); once it is fixed, run issue-pipeline again with args {plan: remaining_plan} (through a generated wrapper if it is too large to type): merged lanes are not rebuilt, and stopped lanes continue from their branches. Then ask once before pushing. Every merged issue has a `Closes #n` line in its commits, so pushing the base to the default branch closes it; close by hand only an issue that stays open after that. If the user wants a pull request instead, or the repo requires one, push the base to a new branch and open one pull request into the default branch whose description has a `Closes #n` line for every merged issue, one line each, because GitHub and GitLab close only the issue each keyword names. Never close or edit a parent issue. After the push, post each issue\'s after_push checks on it as a checklist comment, and open a follow-up issue for any check that then fails.',
+  next: 'Summarise per lane for the user: issues, status, which lanes needed a merge resolved, and the reason for anything not merged; mention replan_warnings if any, and left_over: worktrees or branches the cleanup could not remove. Then run /engineering-workflow:run-stats on this run\'s transcript folder (with the plan run\'s, and earlier build runs\' of the same batch) and include its summary and per-wave table. If remaining_plan is present, say what the user must fix first (a permission, a toolchain, a decision); once it is fixed, run issue-pipeline again with args {plan: remaining_plan} (through a generated wrapper if it is too large to type): merged lanes are not rebuilt, and stopped lanes continue from their branches. Then ask once before pushing. Every merged issue has a `Closes #n` line in its commits, so pushing the base to the default branch closes it. GitHub does that within about a minute of the push: wait a minute before checking which merged issues are still open, and close by hand only those. If the user wants a pull request instead, or the repo requires one, push the base to a new branch and open one pull request into the default branch whose description has a `Closes #n` line for every merged issue, one line each, because GitHub and GitLab close only the issue each keyword names. Never close or edit a parent issue. After the push, tick in each merged issue the acceptance criteria its lane\'s review found met (its criteria), wherever the issue keeps its checklist: the description, or a comment such as the Agent Brief (edit a comment with \`gh api -X PATCH repos/{owner}/{repo}/issues/comments/<id> -f body=...\`). Change nothing else in the text, and leave unmet criteria unticked and say which. In a pull request, list each issue\'s criteria as a ticked checklist in the description. Then post each issue\'s after_push checks on it as a checklist comment, and open a follow-up issue for any check that then fails.',
 }
