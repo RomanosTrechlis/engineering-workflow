@@ -52,6 +52,57 @@ A second run takes the approved plan and needs nothing more from the user:
 
 The run never pushes. Claude summarises it, with measured time and cost from the `run-stats` skill, and asks once before pushing. Every commit that completes an issue ends with `Closes #n`, so the push to the default branch closes the issues. After the push, Claude ticks the acceptance criteria the reviews confirmed in each issue's own checklist, and posts the after-push checks, such as "passes on CI", as a checklist comment to verify later.
 
+## The workflow and the skills
+
+The repository is a Claude Code plugin with one workflow and three skills. Each has its own design notes in this folder, with every decision and the run behind it.
+
+### `issue-pipeline`, the workflow
+
+This is the pipeline itself: steps 4 and 5 above, and the instructions Claude follows for step 6.
+
+- **Run it** from the repository's root folder: `/engineering-workflow:issue-pipeline` with issue numbers, a label or a milestone. That is the plan run. Once you approve the plan, Claude starts the build run with it.
+- **It needs** issues with acceptance criteria, `gh` signed in to the repository's GitHub, and ideally a repository prepared by `setup-repo`.
+- **It produces** the lanes merged into your local base branch, with a merge commit per lane that lists `Closes #n` for each of its issues. Its result gives each lane's status, the reason for anything that didn't merge, each acceptance criterion's answer from the review, the checks to run after the push, anything the cleanup couldn't remove, and a remaining plan to run again when lanes didn't merge.
+- **It never** pushes, closes issues, installs a toolchain, or works around a command the permission check denied.
+- **Its agents:** the planner, the builders, reviewers, fix agents, resolvers and replan agents run on Sonnet at high effort. The merge, landing, preflight and cleanup agents run on Haiku, because they mostly wait on commands. At most four lanes build at once, since they share one machine, and a lane gets at most two fix rounds.
+- **What it costs:** $0.66 to $1.77 per issue in the measured runs, and 12 to 35 minutes per wave.
+
+Design notes: [`issue-pipeline.md`](issue-pipeline.md).
+
+### `setup-repo`
+
+Prepares a repository once, so pipeline runs don't stop for the user: step 1 above.
+
+- **Run it** once per repository, in a session started in its root folder: `/engineering-workflow:setup-repo`. Run it again when a run stopped on a trust prompt, a blocked gate command, untracked `.claude` files or a formatter failing on line endings.
+- **It checks** that the folder is a git repository's root, that `gh` can see the repository, and whether Claude Code has saved a trust answer for the folder. It only reads that answer; if there is none, it tells you to open Claude Code there once and accept.
+- **It changes** `.gitignore` (adding `.claude/worktrees/` and `.claude/settings.local.json`), adds a `.gitattributes` for LF line endings on Windows (asking first if committed files would be converted), runs `dod` when there is no definition of done, and writes the permission rules you approve into `.claude/settings.local.json`, with the longer prompt-cache setting if the gate has slow checks.
+- **It never** changes Claude Code's own settings or permission mode, proposes broad permission rules, or commits unless you ask.
+
+Design notes: [`setup-repo.md`](setup-repo.md).
+
+### `dod`
+
+Writes or updates a repository's definition of done: step 3 above.
+
+- **Run it** with `/engineering-workflow:dod`, or let `setup-repo` run it.
+- **It reads** the repository first (CLAUDE.md, the README, CI configuration, build and lint files) and drafts four lists: the gate, slow checks, after-push checks and rules. Then it runs and times each gate command on a clean base branch, and asks only what the repository can't answer, one question at a time.
+- **It writes** `docs/agents/definition-of-done.md`, or wherever the repository's agent docs live, with fixed headings the planner reads, and points CLAUDE.md at it. In a repository that already has one, it keeps your wording and changes only what no longer matches.
+- **It never** installs a missing toolchain, puts a command that fails on the base branch into the gate without asking, or puts the file in `.claude/agents/`, where Claude Code would load it as a subagent.
+- **It also suggests** pinning tools that the gate downloads each time it runs, because the permission check can block such a download in the middle of a run.
+
+Design notes: [`dod.md`](dod.md).
+
+### `run-stats`
+
+Reports what pipeline runs took, from their logs: part of step 6 above.
+
+- **Run it** with `/engineering-workflow:run-stats`, or let the pipeline's final summary run it. It takes the transcript folders of one or more runs, so a batch that needed more than one build run is reported as one.
+- **It reports** build time, planning time, time agents waited to start, agent time, tokens and cost, in total and per merged issue, then tables per step, per wave and per lane.
+- **It works** with a bundled Node script that reads the logs and prices every request's tokens at API list prices, so the numbers are counted, never estimated. It changes nothing.
+- **It leaves out** the session that started the runs, whose log mixes the run with design and other work. On a subscription, its dollar figures are an equivalent for comparing runs, not a bill.
+
+Design notes: [`run-stats.md`](run-stats.md).
+
 ## Why it works this way
 
 ### A script runs the process, not a conversation
