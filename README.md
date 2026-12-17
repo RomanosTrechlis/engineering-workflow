@@ -11,7 +11,7 @@ For how the whole process works, why it is built this way, what it costs and whe
 | `issue-pipeline` workflow | Takes existing GitHub issues, groups them into parallel lanes, and runs each lane through a tests-first builder and an independent reviewer, then merges the lanes into your local branch, resolving merge conflicts on the way. |
 | `setup-repo` skill | Gets a repository ready for pipeline runs that don't stop for you: checks the folder is trusted, ignores Claude Code's worktrees, keeps line endings LF, writes the definition of done (through `dod`) and adds narrow permission rules for the gate. |
 | `dod` skill | Walks through a repository, times its test commands, asks what it can't work out, and writes the definition of done that `issue-pipeline` reads. |
-| `run-stats` skill | Reports what pipeline runs took, from their logs: build time, waiting, agent time, tokens and API-equivalent cost, in total, per merged issue, per step, per wave and per lane. |
+| `run-stats` skill | Reports what pipeline runs took, from their logs: build time, waiting, agent time, tokens and API-equivalent cost, in total, per merged issue, per model, per step, per wave and per lane. |
 
 The reasoning behind each workflow and skill lives in [`docs/`](docs/): [`docs/issue-pipeline.md`](docs/issue-pipeline.md), [`docs/setup-repo.md`](docs/setup-repo.md), [`docs/dod.md`](docs/dod.md) and [`docs/run-stats.md`](docs/run-stats.md).
 

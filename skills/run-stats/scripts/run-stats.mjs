@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Reports what issue-pipeline runs took, from their logs: time, tokens and API-equivalent cost,
-// in total, per merged issue, per step, per wave and per lane. Reads only.
+// in total, per merged issue, per model, per step, per wave and per lane. Reads only.
 // Usage: node run-stats.mjs <transcript folder> [<transcript folder> ...]
 // A transcript folder is <session>/subagents/workflows/wf_<id>, as the Workflow tool prints it.
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
@@ -36,15 +36,21 @@ export function agentStats(file) {
     if (o.timestamp && o.type !== 'attachment') { start ??= o.timestamp; end = o.timestamp }
     if (o.type === 'assistant' && o.message) requests.set(o.requestId || o.message.id, o.message)
   }
-  const s = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, start, end }
+  const s = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, start, end, byModel: {} }
   for (const { model, usage: u = {} } of requests.values()) {
+    if (model === '<synthetic>') continue // Claude Code's own messages, such as an API error: no request was made
     const cc = u.cache_creation
     const w5 = cc ? cc.ephemeral_5m_input_tokens || 0 : u.cache_creation_input_tokens || 0
     const w1 = cc ? cc.ephemeral_1h_input_tokens || 0 : 0
     const inp = u.input_tokens || 0, read = u.cache_read_input_tokens || 0, out = u.output_tokens || 0
     const [pi, p5, p1, pr, po] = price(model, inp + w5 + w1 + read)
-    s.usd += (inp * pi + w5 * p5 + w1 * p1 + read * pr + out * po) / 1e6
+    const cost = { input: inp * pi / 1e6, cacheWrite: (w5 * p5 + w1 * p1) / 1e6, cacheRead: read * pr / 1e6, output: out * po / 1e6 }
+    const usd = cost.input + cost.cacheWrite + cost.cacheRead + cost.output
+    s.usd += usd
     s.input += inp; s.cacheWrite += w5 + w1; s.cacheRead += read; s.output += out
+    const m = (s.byModel[(model || 'unknown').replace(/^claude-/, '')] ??= { input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, cost: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } })
+    m.usd += usd; m.input += inp; m.cacheWrite += w5 + w1; m.cacheRead += read; m.output += out
+    for (const k in cost) m.cost[k] += cost[k]
   }
   s.tokens = s.input + s.cacheWrite + s.cacheRead + s.output
   s.minutes = start ? (Date.parse(end) - Date.parse(start)) / 60000 : 0
@@ -112,22 +118,30 @@ export function report(folders) {
     }
   }
 
-  // Lanes: costs add up across runs; the status is the last run's.
+  // Lanes: costs add up across the runs of one batch; the status is the last run's. Each plan run
+  // starts a new batch, because lane ids (A, B, ...) repeat from one batch to the next.
+  let batch = 0
+  for (const r of runs) { if (r.mode === 'plan') batch++; r.batch = batch }
+  const batches = batch
+  const key = (r, id) => batches > 1 ? `${r.batch}/${id}` : id
   const lanes = new Map()
   for (const r of runs) {
     for (const l of r.result.lanes || r.result.results || []) {
-      const id = l.lane
+      const id = key(r, l.lane)
       const prev = lanes.get(id) || { id, issues: l.issues || [], resolved: false }
       lanes.set(id, { ...prev, status: l.status, resolved: prev.resolved || !!l.resolved, issues: l.issues || prev.issues })
     }
   }
-  for (const a of all) {
-    if (!a.lane) continue
-    const l = lanes.get(a.lane) || { id: a.lane, issues: [], status: '?', resolved: false }
-    l.usd = (l.usd || 0) + a.usd; l.minutes = (l.minutes || 0) + a.minutes
-    l.fixRounds = (l.fixRounds || 0) + (a.step === 'fix' ? 1 : 0)
-    if (['resolve', 'check merge', 'redo merge', 'land'].includes(a.step)) l.resolved = true
-    lanes.set(a.lane, l)
+  for (const r of runs) {
+    for (const a of r.agents) {
+      if (!a.lane) continue
+      const id = key(r, a.lane)
+      const l = lanes.get(id) || { id, issues: [], status: '?', resolved: false }
+      l.usd = (l.usd || 0) + a.usd; l.minutes = (l.minutes || 0) + a.minutes
+      l.fixRounds = (l.fixRounds || 0) + (a.step === 'fix' ? 1 : 0)
+      if (['resolve', 'check merge', 'redo merge', 'land'].includes(a.step)) l.resolved = true
+      lanes.set(id, l)
+    }
   }
   const laneList = [...lanes.values()]
   const mergedIssues = sum(laneList.filter(l => l.status === 'merged'), l => l.issues.length)
@@ -137,6 +151,17 @@ export function report(folders) {
     : r.agents.length ? (Date.parse(r.agents.at(-1).end) - Date.parse(r.agents[0].start)) / 60000 : 0)
   const buildMinutes = runMinutes(buildRuns)
   const waiting = sum(all.filter(a => a.wait > 1), a => a.wait)
+
+  // Per model: one agent normally uses one model, but its requests are counted wherever they went.
+  const models = new Map()
+  for (const a of all) {
+    for (const [name, t] of Object.entries(a.byModel)) {
+      const m = models.get(name) || { agents: 0, input: 0, cacheWrite: 0, cacheRead: 0, output: 0, usd: 0, cost: { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 } }
+      m.agents++; m.input += t.input; m.cacheWrite += t.cacheWrite; m.cacheRead += t.cacheRead; m.output += t.output; m.usd += t.usd
+      for (const k in t.cost) m.cost[k] += t.cost[k]
+      models.set(name, m)
+    }
+  }
 
   const steps = new Map()
   for (const a of all) {
@@ -154,6 +179,11 @@ export function report(folders) {
   }
   out.push(`Agents: ${all.length} · ${mins(sum(all, a => a.minutes))} of agent time · ${mtok(sum(all, a => a.tokens))} tokens (input ${mtok(sum(all, a => a.input))}, cache writes ${mtok(sum(all, a => a.cacheWrite))}, cache reads ${mtok(sum(all, a => a.cacheRead))}, output ${mtok(sum(all, a => a.output))})`)
   out.push(`Cost at API list prices: ${money(usd)}` + (mergedIssues ? ` · ${money(usd / mergedIssues)} and ${mins(buildMinutes / mergedIssues)} of build time per merged issue` : '') + (laneList.length ? ` · ${money(usd / laneList.length)} per lane` : '') + (waves.length ? ` · ${mins(buildMinutes / waves.length)} per wave` : ''))
+  const byCost = [...models].sort((a, b) => b[1].usd - a[1].usd)
+  out.push('', '### Tokens per model', '', '| Model | Agents | Input | Cache writes | Cache reads | Output | Total |', '|---|---|---|---|---|---|---|')
+  for (const [name, m] of byCost) out.push(`| ${name} | ${m.agents} | ${mtok(m.input)} | ${mtok(m.cacheWrite)} | ${mtok(m.cacheRead)} | ${mtok(m.output)} | ${mtok(m.input + m.cacheWrite + m.cacheRead + m.output)} |`)
+  out.push('', '### Cost per model, by kind of token', '', '| Model | Input | Cache writes | Cache reads | Output | Total | Share |', '|---|---|---|---|---|---|---|')
+  for (const [name, m] of byCost) out.push(`| ${name} | ${money(m.cost.input)} | ${money(m.cost.cacheWrite)} | ${money(m.cost.cacheRead)} | ${money(m.cost.output)} | ${money(m.usd)} | ${usd ? Math.round(100 * m.usd / usd) : 0}% |`)
   out.push('', '### Per step', '', '| Step | Agents | Cost | Agent time |', '|---|---|---|---|')
   for (const [step, s] of [...steps].sort((a, b) => b[1].usd - a[1].usd)) out.push(`| ${step} | ${s.agents} | ${money(s.usd)} | ${mins(s.minutes)} |`)
   if (waves.length) {
@@ -170,7 +200,7 @@ export function report(folders) {
     }
   }
   out.push('', 'Agents only: the session that started the runs is not included. On a subscription the cost is what the same tokens would cost on the API, not a bill.')
-  return { text: out.join('\n'), usd, mergedIssues, lanes: laneList, waves, steps: Object.fromEntries(steps), buildMinutes }
+  return { text: out.join('\n'), usd, mergedIssues, lanes: laneList, waves, steps: Object.fromEntries(steps), models: Object.fromEntries(models), buildMinutes }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

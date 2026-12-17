@@ -97,7 +97,7 @@ Design notes: [`dod.md`](dod.md).
 Reports what pipeline runs took, from their logs: part of step 6 above.
 
 - **Run it** with `/engineering-workflow:run-stats`, or let the pipeline's final summary run it. It takes the transcript folders of one or more runs, so a batch that needed more than one build run is reported as one.
-- **It reports** build time, planning time, time agents waited to start, agent time, tokens and cost, in total and per merged issue, then tables per step, per wave and per lane.
+- **It reports** build time, planning time, time agents waited to start, agent time, tokens and cost, in total and per merged issue, then tokens and cost per model, split by kind of token, and tables per step, per wave and per lane. Several batches can go in one report.
 - **It works** with a bundled Node script that reads the logs and prices every request's tokens at API list prices, so the numbers are counted, never estimated. It changes nothing.
 - **It leaves out** the session that started the runs, whose log mixes the run with design and other work. On a subscription, its dollar figures are an equivalent for comparing runs, not a bill.
 
@@ -160,6 +160,15 @@ These figures come from the Claude Code session logs, priced at API list prices 
 The first four rows include the orchestrating session; the rest count the planning and build agents only. The early runs priced the Haiku merge agents about ten times too high, which changes their totals by a dollar or two.
 
 In a typical batch, the builders take 40% to 55% of the cost, reviews with their fix rounds about a third, and conflict resolution and replanning most of the rest. The merge agents cost cents. Every fix in the "why" section above shows up somewhere in this table: the third run's ten hours of waiting were trust prompts, and the first workflow run spent 38% of its main run rebuilding prompt caches that expired while agents waited on slow tests.
+
+Split by model, the five Go and Postgres batches look like this:
+
+| Model | Agents | Tokens | Cache writes | Cache reads | Output | Cost |
+|---|---|---|---|---|---|---|
+| Sonnet 5.5 | 359 | 376.5M | 28.9M, $72.36 | 344.3M, $34.43 | 3.2M, $31.82 | $138.63 (99%) |
+| Haiku 5.5 | 63 | 31.5M | 4.8M, $0.61 | 26.6M, $0.27 | 133k, $0.07 | $0.94 (1%) |
+
+Fresh input is almost nothing (7,000 tokens over 129 issues), because every agent's prompt goes through the cache. Moving more steps to the cheap model would save little. Half the bill is cache writes: every token an agent adds to its context is written to the cache once and read back on each later request, and an agent that reads the code and runs the tests adds a lot. Fewer agents per issue, or smaller contexts, is where a real saving would have to come from.
 
 ## The good
 

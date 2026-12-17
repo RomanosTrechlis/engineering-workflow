@@ -43,7 +43,36 @@ assert.match(r.text, /Issues merged: 3 of 4/)
 assert.match(r.text, /agents waiting to start 2m/)
 assert.match(r.text, /\| 1 \| A, B \| 17m \|/)
 assert.equal(r.lanes.find(l => l.id === 'A').minutes, 12) // the attachment line's early time is not the agent's start
+// Per model: Sonnet had build, review and the resolution check; Haiku the merge agent.
+const { 'sonnet-5-5': S, 'haiku-5-5': H } = r.models
+assert.deepEqual([S.agents, S.input, S.cacheWrite, S.cacheRead, S.output], [3, 1000, 300000, 1e6, 100000]); near(S.usd, 1.10 + 0.502 + 0.40)
+assert.deepEqual([H.agents, H.cacheRead, H.output], [1, 210000, 2000]); near(H.usd, 0.0014 + 0.0085)
+near(S.cost.cacheWrite, 0.9); near(S.cost.cacheRead, 0.1); near(S.cost.output, 1.0); near(S.cost.input, 0.002)
+assert.match(r.text, /\| sonnet-5-5 \| 3 \| 1k \| 300k \| 1\.0M \| 100k \| 1\.4M \|/)
+assert.match(r.text, /\| sonnet-5-5 \| \$0\.00 \| \$0\.90 \| \$0\.10 \| \$1\.00 \| \$2\.00 \| 100% \|/)
 assert.deepEqual(parseLabel('redo merge C (2)'), { step: 'redo merge', lane: 'C' })
 assert.deepEqual(parseLabel('integrate wave 3'), { step: 'integrate' })
 assert.equal(price(haiku, 150000)[0], 0.5); assert.equal(price('claude-sonnet-5-5', 150000)[0], 2)
+
+// Two batches in one report: lane A of each stays separate, keyed by batch.
+const twoBatches = mkdtempSync(join(tmpdir(), 'run-stats-'))
+const runDir = (id, mode, lanes, agents) => {
+  const d = join(twoBatches, 'subagents', 'workflows', id); mkdirSync(d, { recursive: true })
+  for (const [aid, label, min] of agents) {
+    writeFileSync(join(d, `agent-${aid}.jsonl`), line(min, sonnet, { output_tokens: 1000 }, id + aid) + '\n')
+    writeFileSync(join(d, `agent-${aid}.meta.json`), JSON.stringify({ description: label }))
+  }
+  mkdirSync(join(twoBatches, 'workflows'), { recursive: true })
+  writeFileSync(join(twoBatches, 'workflows', id + '.json'), JSON.stringify({ result: { mode, lanes }, logs: mode === 'run' ? ['Wave 1: lanes A'] : [] }))
+  return d
+}
+const b = report([
+  runDir('wf_p1', 'plan', undefined, [['p1', 'planner', 1]]),
+  runDir('wf_r1', 'run', [{ lane: 'A', issues: [1], status: 'merged' }], [['b1', 'build A', 2]]),
+  runDir('wf_p2', 'plan', undefined, [['p2', 'planner', 3]]),
+  runDir('wf_r2', 'run', [{ lane: 'A', issues: [2, 3], status: 'merged' }], [['b2', 'build A', 4]]),
+])
+assert.deepEqual(b.lanes.map(l => [l.id, l.issues]), [['1/A', [1]], ['2/A', [2, 3]]])
+assert.equal(b.mergedIssues, 3)
+
 console.log('run-stats tests passed')
